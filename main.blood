@@ -1,0 +1,8 @@
+namespace trial
+
+pub fn bootstrap_status() -> str { "bootstrap only: no service" }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let status = bootstrap_status()
+    std.sys.Stdio.write_out("$status\n")?
+}

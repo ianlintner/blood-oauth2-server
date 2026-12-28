@@ -1,0 +1,69 @@
+{
+  "contract": {
+    "repo": "https://github.com/ianlintner/oauth2-conformance.git",
+    "revision": "928c2d15afd26494e2f1827a72cb7c59e625204d",
+    "tree": "62ced74aa2f9909c83e82bc00038ddede05604c7",
+    "trackedFiles": 571,
+    "sha256Manifest": "c1132c7370fd57d81d704f3fa573ee3e53dad3248e2df88bd0b9c15a4f8102b6",
+    "seed": "956308b768e0f507c37e9906dbcebd5e6a65039cfed39ae3a6da153d821dc991",
+    "runnerLock": "23e0f1e3024b772b183b1341085435d96928892b7711dc1e02a9e5fa32b96618",
+    "runnerDependencies": "ef5bf0e5199538bfe5e8486e05557013626f7cb4fe53512c082469a8b6c2f688",
+    "packages": {
+      "yaml": "2.9.1",
+      "ajv": "8.20.0",
+      "ajv-formats": "3.0.1",
+      "tsx": "4.23.16"
+    },
+    "selection": "9edd784893f792e13b78d0697f825019c98bc0d3897350d78e284c6fe2413c88"
+  },
+  "common": {
+    "image": "silkeh/clang@sha256:f5ce959d91f059acf5a4b3f1c19f46713c4b2881c7d7cd1d5143ca1d1412277f",
+    "platform": "linux/amd64",
+    "imageId": "sha256:8268dc7350599dffb25a16b598ac7b6c484d55dd79fac471d7ced92eca4e4b57",
+    "clang": "19.1.7",
+    "lld": "19.1.7",
+    "glibc": "2.36",
+    "openssl": "3.0.20",
+    "libcrypto": "72db1b3de8b7dfbaba4c056135f408da555f9d5e137c82129478e07e769f8070",
+    "node": {
+      "version": "24.24.0",
+      "url": "https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-24.24.0.tgz",
+      "sha256": "8a6cee38d46f52e673962ecf1c941e0a109dc083899f917d05f78ad0aa98e6a6",
+      "extracted": "9963aa03f84762b9a406f421a913ea1f7f9d6e06a4fbabe26f38288984829a28"
+    },
+    "pnpm": {
+      "version": "10.29.3",
+      "url": "https://registry.npmjs.org/pnpm/-/pnpm-10.29.3.tgz",
+      "sha256": "a74f4dbd3f5a7ca874d004135271f0b697b683bf1fd2fc2133961161cd25b29c",
+      "extracted": "04796dcf048e8896124100439f7e17f78b28a9dac4b3421b11f9ccafb4f0ae2d"
+    },
+    "checkout": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "cpu": 2,
+    "memory": "3g",
+    "pids": 256,
+    "scratch": "1g",
+    "tmp": "256m",
+    "testNetwork": "loopback only, shared isolated namespace",
+    "installation": "pnpm install --frozen-lockfile --ignore-scripts (in /runner, HOME=/scratch, CI=true, PATH=/node/bin:$PATH)",
+    "digestMethod": "sha256 of GNU tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=go=rX,u=rwX -cf - NAME, LC_ALL=C. Top-level directories node, pnpm and language. For std: from language root std-store. From contract/runner for node_modules exclude node_modules/.modules.yaml and node_modules/.pnpm-workspace-state-v1.json only (nondeterministic installation metadata, no executable data).",
+    "nodeLayout": "Extract package/bin/node only stripping one component to node, link node/bin/pnpm to /pnpm/bin/pnpm.cjs before hashing, strip first component of pnpm archive. Container mounts /node and /pnpm. Pin all tracked bytes: from contract git ls-files -z | xargs -0 sha256sum | sha256sum in C locale."
+  },
+  "language": {
+    "label": "blood-oauth2-server",
+    "version": "0.0.25",
+    "url": "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz",
+    "sha256": "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84",
+    "extracted": "55d658e695b844e6d4b2464841178b8ecc2531c3e71c4414177a73598e163dce",
+    "std": "35f07039986ec225a50da623860b48577880b79d34c9f79922cac9ffc8b4b0d0",
+    "source": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
+    "sourceUrl": "https://codeload.github.com/anomalyco/blood/tar.gz/427981f4d5a53da52eaa1f70b75170bd23c2de46",
+    "sourceArchive": "dfb8e56d2ba0c6db691c971b5eaff9f90c2eaffb21c30b80cf037b14817ba0a6",
+    "guideTree": "ee1ec08c58730af42f8c223a35a4d71f2d05c6f4",
+    "yaml": "pkg/yaml 0.1.0 @ 427981f4d5a53da52eaa1f70b75170bd23c2de46",
+    "yamlTree": "14418ddfa567421825d406165cdcd8c9261781f6",
+    "http": "pkg/http @ 427981f4d5a53da52eaa1f70b75170bd23c2de46",
+    "httpTree": "289aefc3da25377b69c9837d4c7f5d1e614f5253",
+    "opensslHeaders": "https://deb.debian.org/debian/pool/main/o/openssl/libssl-dev_3.0.20-1~deb12u2_amd64.deb",
+    "headersDigest": "43ef5c109056b1507a0972631ee8292e727029aeda1516b4672cb041730ae3af"
+  }
+}
