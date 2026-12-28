@@ -1,0 +1,29 @@
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Acquire pinned inputs
+        run: TRIAL_INPUTS="$RUNNER_TEMP/trial-inputs" make acquire
+      - name: Check, first run
+        run: TRIAL_INPUTS="$RUNNER_TEMP/trial-inputs" make check
+      - name: Check, second run
+        run: TRIAL_INPUTS="$RUNNER_TEMP/trial-inputs" make check
+      - name: Checkout and lock are unchanged
+        run: |
+          git diff --exit-code HEAD
+          test -z "$(git status --porcelain --untracked-files=all --ignored)"

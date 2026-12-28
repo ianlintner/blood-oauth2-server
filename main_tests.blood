@@ -1,0 +1,5 @@
+namespace trial
+
+test "bootstrap status states that no service exists" {
+    assert bootstrap_status() == "bootstrap only: no service"
+}
