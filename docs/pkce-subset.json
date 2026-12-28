@@ -1,0 +1,29 @@
+{
+  "pin": "928c2d15afd26494e2f1827a72cb7c59e625204d",
+  "profile": "core",
+  "implementation": "blood-oauth2-server",
+  "filter": "RFC7636-4.1-code-challenge-required,RFC7636-4.1-verifier-length,RFC7636-4.2-method-without-challenge,RFC7636-4.2-plain-rejected,RFC7636-4.2-s256-supported,RFC7636-4.3-missing-verifier,RFC7636-4.3-verifier-as-challenge,RFC7636-4.3-verifier-mismatch",
+  "expected_ids": [
+    "core.pkce.method-without-challenge",
+    "core.pkce.missing-challenge",
+    "core.pkce.missing-verifier",
+    "core.pkce.plain-method-rejected",
+    "core.pkce.s256-exchanged",
+    "core.pkce.verifier-as-challenge",
+    "core.pkce.verifier-long",
+    "core.pkce.verifier-short",
+    "core.pkce.wrong-verifier"
+  ],
+  "rule": "All listed IDs exactly once, stable/pass, with the declared steps for each. Fail any omission, extra, deferral or skip. No profile claim.",
+  "expected_steps": {
+    "core.pkce.method-without-challenge": 1,
+    "core.pkce.missing-challenge": 1,
+    "core.pkce.missing-verifier": 2,
+    "core.pkce.plain-method-rejected": 1,
+    "core.pkce.s256-exchanged": 2,
+    "core.pkce.verifier-as-challenge": 2,
+    "core.pkce.verifier-long": 2,
+    "core.pkce.verifier-short": 2,
+    "core.pkce.wrong-verifier": 2
+  }
+}
