@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Verifies the acquired inputs, then runs every check without external networking.
 # Usage: TRIAL_INPUTS=/absolute/dir bash ci/check.sh [verify-tools|verify]
+# "bash ci/check.sh selftest" runs only the offline regressions.
 set -euo pipefail
 export LC_ALL=C
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE TAR_OPTIONS
+unset TAR_OPTIONS
 
 # Changing package.lock requires a reviewed change of this digest.
 readonly LOCK_SHA256=644e6e597701c663a344aedffa6b193726a74d4217bd1ebd767ee48e0d4c3fbb
@@ -22,29 +23,174 @@ tree_digest() { # parent directory, then tar arguments that name the tree
     --mode=go=rX,u=rwX -cf - "$@" | digest
 }
 
-contract_git() {
-  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --no-optional-locks \
-    -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$root/contract" "$@"
+# Verifies a checkout as plain data: no Git command reads its metadata or
+# configuration. With a destination, it also writes exactly the verified bytes.
+contract_verify() { # source destination revision tree file-count manifest
+  python3 -I - "$@" <<'PY'
+import hashlib, os, stat, struct, sys
+
+source, target = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])
+revision, tree, count, manifest = sys.argv[3:7]
+files = {}
+
+
+def demand(ok, reason):
+    if not ok:
+        sys.exit("check: contract " + reason)
+
+
+def is_kind(path, kind):
+    try:
+        return kind(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def read(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def object_id(kind, body):
+    return hashlib.sha1(b"%s %d\0" % (kind, len(body)) + body).digest()
+
+
+def walk(directory, prefix):
+    entries = []
+    for name in os.listdir(directory):
+        path, relative = os.path.join(directory, name), prefix + name
+        if relative in (b".git", b"runner/node_modules"):
+            continue
+        info = os.lstat(path)
+        if stat.S_ISDIR(info.st_mode):
+            # Git orders a directory as if its name ended in a slash.
+            entries.append((name + b"/", b"40000", name, walk(path, relative + b"/")))
+        else:
+            demand(stat.S_ISREG(info.st_mode), "has a special file")
+            mode = b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+            data = read(path)
+            files[relative] = (mode, object_id(b"blob", data), data)
+            entries.append((name, mode, name, files[relative][1]))
+    demand(entries, "has an empty directory")
+    return object_id(b"tree", b"".join(b"%s %s\0%s" % entry[1:] for entry in sorted(entries)))
+
+
+def index_entries(data):
+    demand(data[:8] == b"DIRC\0\0\0\2" and hashlib.sha1(data[:-20]).digest() == data[-20:],
+           "index is unreadable")
+    found, at = {}, 12
+    for _ in range(struct.unpack(">I", data[8:12])[0]):
+        mode = struct.unpack(">I", data[at + 24:at + 28])[0]
+        flags = struct.unpack(">H", data[at + 60:at + 62])[0]
+        name = data[at + 62:data.index(b"\0", at + 62)]
+        # No merge stage, assume-unchanged or extended flag, and no repeated path.
+        demand(not flags & 0xF000 and name not in found, "has staged changes")
+        found[name] = (b"%o" % mode, data[at + 40:at + 60])
+        at += (62 + len(name) + 8) & ~7
+    return found
+
+
+git = os.path.join(source, b".git")
+head, index = os.path.join(git, b"HEAD"), os.path.join(git, b"index")
+demand(is_kind(git, stat.S_ISDIR) and is_kind(head, stat.S_ISREG)
+       and is_kind(index, stat.S_ISREG), "is not a git checkout")
+demand(read(head) == revision.encode() + b"\n", "is at another revision")
+demand(walk(source, b"").hex() == tree, "has modified or extra files")
+demand(index_entries(read(index)) == {name: entry[:2] for name, entry in files.items()},
+       "has staged changes")
+demand(len(files) == int(count), "file count drift")
+lines = b"".join(b"%s  %s\n" % (hashlib.sha256(files[name][2]).hexdigest().encode(), name)
+                 for name in sorted(files))
+demand(hashlib.sha256(lines).hexdigest() == manifest, "bytes drift")
+
+if target:
+    for name, (mode, _, data) in files.items():
+        path = os.path.join(target, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "xb") as handle:
+            handle.write(data)
+        os.chmod(path, 0o755 if mode == b"100755" else 0o644)
+PY
 }
 
-verify_contract() {
-  [[ -d $root/contract/.git && ! -L $root/contract ]] || die 'contract is not a git checkout'
-  expect 'contract revision' "$(contract_git rev-parse HEAD)" "$(pin .contract.revision)"
-  expect 'contract tree' "$(contract_git rev-parse 'HEAD^{tree}')" "$(pin .contract.tree)"
-  contract_git diff-index --cached --quiet HEAD -- || die 'contract has staged changes'
-  contract_git diff --quiet HEAD -- || die 'contract has modified files'
-  expect 'contract file count' "$(contract_git ls-files | wc -l)" "$(pin .contract.trackedFiles)"
-  expect 'contract bytes' \
-    "$(cd "$root/contract" && contract_git ls-files -z | xargs -0 sha256sum | digest)" \
-    "$(pin .contract.sha256Manifest)"
+# Offline regression for the verifier, on a synthetic checkout made here. Its
+# repository filter is an inert sentinel that only records that it ran.
+selftest_contract() (
+  box=$(mktemp -d)
+  trap 'rm -rf -- "$box"' EXIT
+  base=$box/base
 
-  local present tracked
-  present=$(cd "$root/contract" \
-    && find . \( -path ./.git -o -path ./runner/node_modules \) -prune \
-      -o ! -type d -printf '%P\n' | sort)
-  tracked=$(contract_git -c core.quotePath=false ls-files | sort)
-  expect 'contract extra files' "$present" "$tracked"
+  fixture_git() { # directory, then git arguments
+    local directory=$1
+    shift
+    env -i PATH="$PATH" HOME="$box" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+      git -C "$directory" -c core.hooksPath=/dev/null -c user.name=fixture \
+      -c user.email=fixture@invalid "$@"
+  }
+  variant() { cp -a -- "$base" "$box/$1"; }
+  refused() { # reason, directory
+    local output
+    output=$(contract_verify "$2" '' "$revision" "$tree" 3 "$manifest" 2>&1) \
+      && die "self-test: accepted a contract that $1"
+    [[ $output == "check: contract $1" ]] || die "self-test: expected '$1', got '$output'"
+  }
 
+  mkdir -p "$base/dir"
+  printf 'synthetic\n' >"$base/dir/file"
+  printf 'synthetic\n' >"$base/dir.txt"
+  printf 'synthetic\n' >"$base/tool"
+  chmod 755 "$base/tool"
+  fixture_git "$base" init --quiet
+  fixture_git "$base" add --all
+  fixture_git "$base" commit --quiet --message fixture
+  fixture_git "$base" checkout --quiet --detach
+  revision=$(fixture_git "$base" rev-parse HEAD)
+  tree=$(fixture_git "$base" rev-parse 'HEAD^{tree}')
+  manifest=$(cd "$base" && sha256sum dir.txt dir/file tool | digest)
+
+  variant modified
+  printf 'changed\n' >"$box/modified/dir/file"
+  refused 'has modified or extra files' "$box/modified"
+  variant extra
+  : >"$box/extra/untracked"
+  refused 'has modified or extra files' "$box/extra"
+  variant staged
+  printf 'changed\n' >"$box/staged/dir/file"
+  fixture_git "$box/staged" add dir/file
+  printf 'synthetic\n' >"$box/staged/dir/file"
+  refused 'has staged changes' "$box/staged"
+  variant revision
+  printf '%040d\n' 0 >"$box/revision/.git/HEAD"
+  refused 'is at another revision' "$box/revision"
+  variant link
+  ln -s dir.txt "$box/link/alias"
+  refused 'has a special file' "$box/link"
+  variant hollow
+  mkdir "$box/hollow/empty"
+  refused 'has an empty directory' "$box/hollow"
+
+  printf '#!/bin/sh\n: >"%s/called"\nexec cat\n' "$box" >"$box/sentinel"
+  chmod 700 "$box/sentinel"
+  fixture_git "$base" config filter.sentinel.clean "$box/sentinel"
+  mkdir -p "$base/.git/info"
+  printf '* filter=sentinel\n' >"$base/.git/info/attributes"
+  touch -d @0 -- "$base/dir/file"
+
+  contract_verify "$base" "$box/copy" "$revision" "$tree" 3 "$manifest"
+  [[ ! -e $box/called ]] || die 'self-test: verification ran a repository filter'
+  [[ -x $box/copy/tool && -f $box/copy/dir/file && ! -e $box/copy/.git ]] \
+    || die 'self-test: verified copy'
+  # Control: Git does run that filter here, so the sentinel is live.
+  fixture_git "$base" status --porcelain >/dev/null
+  [[ -e $box/called ]] || die 'self-test: filter sentinel is inactive'
+  printf 'self-test: contract verification pass\n'
+)
+
+verify_contract() { # optional destination for the verified copy
+  [[ -d $root/contract && ! -L $root/contract ]] || die 'contract is not a directory'
+  contract_verify "$root/contract" "${1:-}" \
+    "$(pin .contract.revision)" "$(pin .contract.tree)" \
+    "$(pin .contract.trackedFiles)" "$(pin .contract.sha256Manifest)"
   expect 'seed' "$(file_digest "$root/contract/examples/seed.yaml")" "$(pin .contract.seed)"
   expect 'runner lock' "$(file_digest "$root/contract/runner/pnpm-lock.yaml")" \
     "$(pin .contract.runnerLock)"
@@ -79,9 +225,9 @@ verify_tools() {
   verify_image
 }
 
-verify_dependencies() {
+verify_dependencies() { # contract directory
   expect 'runner dependencies' \
-    "$(tree_digest "$root/contract/runner" --anchored \
+    "$(tree_digest "$1/runner" --anchored \
       --exclude=node_modules/.modules.yaml \
       --exclude=node_modules/.pnpm-workspace-state-v1.json node_modules)" \
     "$(pin .contract.runnerDependencies)"
@@ -90,11 +236,27 @@ verify_dependencies() {
 mode=${1:-run}
 (($# <= 1)) || die 'too many arguments'
 case $mode in
-  run | verify | verify-tools) ;;
+  run | verify | verify-tools | selftest) ;;
   *) die 'unknown mode' ;;
 esac
 
 [[ $(id -u) != 0 ]] || die 'run as a non-root user'
+
+# One local daemon serves verification, the pull and every container run.
+[[ ${DOCKER_CONTEXT:-default} == default ]] || die 'named Docker contexts are not supported'
+export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+[[ $DOCKER_HOST == unix:///* ]] || die 'DOCKER_HOST must name a local Unix socket'
+unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+
+if [[ $mode == run || $mode == selftest ]]; then
+  selftest_contract
+  bash "$repo/ci/acquire.sh" selftest
+fi
+if [[ $mode == selftest ]]; then
+  printf 'check: self-test pass\n'
+  exit 0
+fi
+
 [[ ${TRIAL_INPUTS:-} == /* ]] || die 'TRIAL_INPUTS must be an absolute path'
 root=$(realpath -e -- "$TRIAL_INPUTS") || die 'TRIAL_INPUTS does not exist'
 [[ $root =~ ^/[A-Za-z0-9._/-]+$ ]] || die 'TRIAL_INPUTS has unsupported characters'
@@ -102,7 +264,7 @@ root=$(realpath -e -- "$TRIAL_INPUTS") || die 'TRIAL_INPUTS does not exist'
 
 verify_tools
 if [[ $mode == verify-tools ]]; then exit 0; fi
-verify_dependencies
+verify_dependencies "$root/contract"
 if [[ $mode == verify ]]; then exit 0; fi
 
 stage=$(mktemp -d)
@@ -117,7 +279,7 @@ trap 'exit 143' TERM
 
 # An empty client configuration keeps host proxy settings out of containers.
 mkdir "$stage/docker" "$stage/src" "$stage/src/ci" "$stage/src/docs" "$stage/src/test" \
-  "$stage/fixture"
+  "$stage/fixture" "$stage/contract"
 export DOCKER_CONFIG=$stage/docker
 
 sources=(
@@ -129,7 +291,15 @@ for file in "${sources[@]}"; do
   cp -- "$repo/$file" "$stage/src/$file"
 done
 cp -- "$repo/test/runner-control.mjs" "$stage/fixture/runner-control.mjs"
-chmod -R a+rX,go-w "$stage/src" "$stage/fixture"
+
+# The evaluator gets a copy that holds only verified data and no Git metadata.
+verify_contract "$stage/contract"
+cp -a -- "$root/contract/runner/node_modules" "$stage/contract/runner/node_modules"
+verify_dependencies "$stage/contract"
+# These two installer records are outside the dependency digest.
+rm -f -- "$stage/contract/runner/node_modules/.modules.yaml" \
+  "$stage/contract/runner/node_modules/.pnpm-workspace-state-v1.json"
+chmod -R a+rX,go-w "$stage/src" "$stage/fixture" "$stage/contract"
 
 image=$(pin .common.image)
 memory=$(pin .common.memory)
@@ -148,7 +318,7 @@ native_mounts=(
 )
 evaluator_mounts=(
   "${source_mount[@]}"
-  --mount "type=bind,src=$root/contract,dst=/contract,readonly"
+  --mount "type=bind,src=$stage/contract,dst=/contract,readonly"
   --mount "type=bind,src=$root/node,dst=/node,readonly"
   --mount "type=bind,src=$root/pnpm,dst=/pnpm,readonly"
 )

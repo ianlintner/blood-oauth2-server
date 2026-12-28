@@ -130,6 +130,7 @@ check_native() { # clang, lld, glibc and Blood versions
 check_node() { # Node.js and pnpm versions
   export PATH=/node/bin:$PATH
   export npm_config_manage_package_manager_versions=false npm_config_update_notifier=false
+  [[ -f /contract/runner/package.json && ! -e /contract/.git ]] || die 'contract mount'
   local reported
   reported=$(node --version) || die 'node version'
   [[ $reported == "v$1" ]] || die 'node version'
