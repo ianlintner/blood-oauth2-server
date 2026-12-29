@@ -427,6 +427,216 @@ function syntheticCases(work) {
     s[first] = FAKE;
   }), skipped(1), disabled('mtls, protected_resources'), unknown(first));
 
+  // Public-only jwks. Private or symmetric material aborts on any registration.
+  const jwtClient = (keys) => ({
+    ...client('client-extra'),
+    public: false,
+    token_endpoint_auth_method: 'private_key_jwt',
+    jwks: { keys },
+  });
+  const withExtra = (extra) => doc((s) => { s.clients.push(extra); });
+  for (const member of ['priv', 'd', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k']) {
+    const bad = { kty: 'RSA', [member]: FAKE };
+    refuse(`jwk member ${member} on confidential registration`,
+      withExtra(jwtClient([bad])));
+    refuse(`jwk member ${member} on public registration`,
+      withExtra({ ...client('client-extra'), jwks: { keys: [bad] } }));
+    refuse(`jwk member ${member} in second key`,
+      withExtra(jwtClient([{ kty: 'EC' }, bad])));
+  }
+  refuse('symmetric jwk type', withExtra(jwtClient([{ kty: 'oct' }])));
+  refuse('symmetric jwk type in second key',
+    withExtra(jwtClient([{ kty: 'EC' }, { kty: 'oct' }])));
+  refuse('symmetric jwk type on public registration',
+    withExtra({ ...client('client-extra'), jwks: { keys: [{ kty: 'oct' }] } }));
+  const publicKeys = [
+    { kty: 'RSA', n: 'AQAB', e: 'AQAB', kid: 'one', alg: 'RS256', use: 'sig' },
+    { kty: 'EC', crv: 'P-256', x: 'test-only', y: 'test-only', key_ops: ['verify'] },
+    { kty: 'OKP', crv: 'Ed25519', x: 'test-only' },
+  ];
+  accept('public jwk set on confidential registration',
+    withExtra(jwtClient(publicKeys)), skipped(1));
+  accept('public jwk set on public registration',
+    withExtra({ ...client('client-extra'), jwks: { keys: publicKeys } }), skipped(1));
+
+  // Malformed web URIs abort, wherever they are registered.
+  const badWebUris = {
+    'no host with port': 'https://:443/cb',
+    'no host empty port': 'https://:/cb',
+    'no host no path': 'https://:443',
+    'userinfo without host': 'https://user@/cb',
+    'userinfo and port without host': 'https://user@:443/cb',
+    'empty authority': 'https:///cb',
+    'missing authority': 'https:/cb',
+    'query without host': 'https://?q=1',
+    'http no host with port': 'http://:9000/cb',
+    'http empty authority': 'http:///cb',
+    'empty bracket host': 'https://[]/cb',
+    'open bracket host': 'https://[::1/cb',
+    'word port': 'https://client.example:port/cb',
+    'non-hex escape': 'https://client.example/%GG',
+    'bare percent': 'https://client.example/%',
+    'short escape': 'https://client.example/%2',
+    'second digit non-hex': 'https://client.example/%2G',
+    'query escape': 'https://client.example/cb?x=%G2',
+    'host escape': 'https://client%GG.example/cb',
+    'loopback escape': 'http://127.0.0.1:9000/%zz',
+  };
+  const extraWith = (fields) => withExtra({ ...client('client-extra'), ...fields });
+  for (const [label, uri] of Object.entries(badWebUris)) {
+    refuse(`redirect ${label}`, extraWith({ redirect_uris: [uri] }));
+    refuse(`second redirect ${label}`, extraWith({ redirect_uris: [REDIRECT, uri] }));
+    refuse(`post logout ${label}`, extraWith({ post_logout_redirect_uris: [uri] }));
+    refuse(`backchannel logout ${label}`, extraWith({ backchannel_logout_uri: uri }));
+    refuse(`frontchannel logout ${label}`, extraWith({ frontchannel_logout_uri: uri }));
+  }
+  const resourceDoc = (uris) => doc((s) => {
+    s.protected_resources = uris.map((resource) => ({
+      resource, scopes: [], allowed_clients: ['client-public'],
+    }));
+  });
+  for (const [label, uri] of Object.entries({
+    'no host with port': 'https://:443/api',
+    'no host empty port': 'https://:/api',
+    'userinfo without host': 'https://user@/api',
+    'userinfo and port without host': 'https://user@:443/api',
+    'http no host': 'http://:9000/api',
+    'empty bracket host': 'https://[]/api',
+    'open bracket host': 'https://[::1/api',
+    'word port': 'https://api.example:port/api',
+    'non-hex escape': 'https://example.invalid/%GG',
+    'bare percent': 'https://example.invalid/a%',
+    'short escape': 'https://example.invalid/a%2',
+    'query escape': 'https://example.invalid/api?x=%G2',
+    'host escape': 'https://%GG.invalid/api',
+  })) {
+    refuse(`resource ${label}`, resourceDoc([uri]));
+  }
+
+  // Valid supported and legitimate unsupported shapes are preserved.
+  const extraClients = (uris) => doc((s) => {
+    uris.forEach((uri, index) => {
+      s.clients.push({ ...client(`client-extra-${index}`), redirect_uris: [uri] });
+    });
+  });
+  accept('valid https redirect shapes', extraClients([
+    'https://extra.example',
+    'https://extra.example?x=1',
+    'https://extra.example:8443/cb',
+    'https://127.0.0.1/cb',
+    'https://[::1]:8443/cb',
+    'https://[2001:db8::1]/cb',
+    'https://extra.example/a%2Fb%20c?d=%aF',
+    'https://extra.example/cb?next=:443',
+    'https://extra.example/a@b:c',
+  ]));
+  accept('legitimate unsupported redirect shapes', extraClients([
+    'http://localhost:9000/cb',
+    'http://127.0.0.1/cb',
+    'http://[::1]:9000/cb',
+    'http://127.0.0.1:9000/a%20b',
+    'com.example.app:/cb',
+    'com.example.app://callback',
+    'com.example.app:callback',
+    'urn:ietf:wg:oauth:2.0:oob',
+  ]), skipped(8));
+  accept('valid logout shapes', extraWith({
+    post_logout_redirect_uris: ['https://rp.example', 'http://localhost:9000/bye?x=%20'],
+    backchannel_logout_uri: 'http://127.0.0.1:9000/logout',
+    frontchannel_logout_uri: 'https://[::1]:8443/logout',
+  }), skipped(1));
+  accept('valid resource shapes', resourceDoc([
+    'https://api.example/test',
+    'https://api.example:8443/a/b',
+    'http://127.0.0.1:9000/mcp',
+    'https://[::1]:8443/api',
+    'https://api.example/a%20b?x=%2F',
+  ]), disabled('protected_resources'));
+
+  // Scalar types: text that needs no tag, typed scalars and explicit tags.
+  const swap = (from, to) => {
+    precondition(BLOCK.includes(from), 'template-marker');
+    return BLOCK.replace(from, to);
+  };
+  const stringFields = {
+    password: (value) => swap(`password: ${FAKE}`, `password: ${value}`),
+    'client name': (value) => swap('client_id: client-public\n',
+      `client_id: client-public\n    name: ${value}\n`),
+    'owner name': (value) => `${BLOCK}  - username: ${value}\n    password: ${FAKE}\n`,
+    email: (value) => `${BLOCK}    email: ${value}\n`,
+    'consent item': (value) => `${BLOCK}      - ${value}\n`,
+  };
+  for (const [kind, value] of Object.entries({
+    'hex beyond 64 bits': '0x10000000000000000',
+    'long hex': '0xFFFFFFFFFFFFFFFFF',
+    'octal beyond 64 bits': '0o2000000000000000000000',
+    'decimal beyond 64 bits': '18446744073709551616',
+    'negative beyond 64 bits': '-9223372036854775809',
+    'float beyond range': '1e400',
+  })) {
+    for (const [field, build] of Object.entries(stringFields)) {
+      refuse(`plain ${kind} as ${field}`, build(value));
+      accept(`quoted ${kind} as ${field}`, build(`'${value}'`));
+      accept(`string tag ${kind} as ${field}`, build(`!!str ${value}`));
+    }
+  }
+  accept('block literal number text', stringFields.password('|-\n      0x10000000000000000'));
+  for (const [label, value] of [
+    ['bare hex prefix', '0x'], ['hex with suffix', '0x10000000000000000g'],
+    ['bad octal digit', '0o8'], ['two dots', '1.2.3'],
+  ]) {
+    accept(`plain look-alike ${label}`, stringFields.password(value));
+  }
+
+  const flowClient = `{client_id: client-public, public: true, `
+    + `token_endpoint_auth_method: none, redirect_uris: ['${REDIRECT}'], `
+    + 'grant_types: [authorization_code]}';
+  const flowUser = `{username: ${OWNER}, password: ${FAKE}, `
+    + 'auto_approve_clients: [client-public]}';
+  const flow = ({
+    root = '', clients = '', users = '', clientTag = '', userTag = '',
+  }) => `${root} {issuer: '${ISSUER}', clients: ${clients} [${clientTag} ${flowClient}], `
+    + `users: ${users} [${userTag} ${flowUser}]}\n`;
+  accept('root map tag', flow({ root: '!!map' }));
+  accept('sequence tags', flow({ clients: '!!seq', users: '!!seq' }));
+  accept('record map tags', flow({ clientTag: '!!map', userTag: '!!map' }));
+  accept('string tags on keys and values',
+    swap(`issuer: ${ISSUER}`, `!!str issuer: !!str ${ISSUER}`)
+      .replace('client_id: client-public', 'client_id: !!str client-public')
+      .replace(`- ${REDIRECT}`, `- !!str ${REDIRECT}`));
+  accept('boolean tag', swap('public: true', 'public: !!bool true'));
+  accept('integer version tag', `seed_version: !!int 1\n${BLOCK}`);
+
+  for (const [label, value] of [
+    ['integer', '!!int 7'], ['invalid integer', '!!int test-only'],
+    ['boolean', '!!bool true'], ['null', "!!null ''"], ['float', '!!float 1.5'],
+    ['binary', '!!binary dGVzdC1vbmx5'], ['timestamp', '!!timestamp 2026-01-01'],
+    ['sequence', '!!seq test-only'], ['local', '!local test-only'],
+    ['foreign', '!<tag:example.invalid,2026:str> test-only'],
+  ]) {
+    refuse(`${label} tag as text`, stringFields['client name'](value));
+  }
+  for (const [label, value] of [
+    ['string', '!!str true'], ['integer', '!!int 1'],
+    ['invalid boolean', '!!bool test-only'], ['local', '!local true'],
+  ]) {
+    refuse(`${label} tag as boolean`, swap('public: true', `public: ${value}`));
+  }
+  for (const [label, value] of [
+    ['string', '!!str 1'], ['float', '!!float 1'], ['integer two', '!!int 2'],
+    ['local', '!local 1'],
+  ]) {
+    refuse(`${label} tag as version`, `seed_version: ${value}\n${BLOCK}`);
+  }
+  refuse('root sequence tag on mapping', flow({ root: '!!seq' }));
+  refuse('root local tag', flow({ root: '!local' }));
+  refuse('map tag on client list', flow({ clients: '!!map' }));
+  refuse('local tag on client list', flow({ clients: '!local' }));
+  refuse('string tag on user list', flow({ users: '!!str' }));
+  refuse('sequence tag on client record', flow({ clientTag: '!!seq' }));
+  refuse('local tag on user record', flow({ userTag: '!local' }));
+  refuse('duplicate string-tagged issuer', `${BLOCK}!!str issuer: ${ISSUER}\n`);
+
   return cases;
 }
 
