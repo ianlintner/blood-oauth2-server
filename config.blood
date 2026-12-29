@@ -1,0 +1,27 @@
+namespace trial
+
+/// The only seed location a launch may name.
+priv fn seed_path() -> str { "/fixtures/seed.yaml" }
+
+priv fn var_equals(name: str, want: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value == want,
+        .None => false,
+    }
+}
+
+/// True only for a launch with no arguments, both exact variables and no
+/// forbidden variable. Presence is read as raw bytes, so empty and non-UTF-8
+/// entries count.
+pub fn config_accepted() -> bool needs { std.sys.Env } {
+    if std.sys.Env.arg_bytes(0) is .Some(_) { return false }
+    if !var_equals("OAUTH2_CONFORMANCE_MODE", "1") { return false }
+    if !var_equals("OAUTH2_CONFORMANCE_SEED", seed_path()) { return false }
+    for name in [
+        "APP_ENV", "ENV", "DATABASE_URL", "SECRETS_FILE",
+        "ISSUER", "HOST", "BIND_ADDR", "PORT",
+    ] {
+        if std.sys.Env.var_bytes(name) is .Some(_) { return false }
+    }
+    true
+}

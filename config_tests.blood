@@ -1,0 +1,100 @@
+namespace trial
+
+priv fn set_valid_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("OAUTH2_CONFORMANCE_MODE", "1")
+    std.sys.Env.Test.set("OAUTH2_CONFORMANCE_SEED", "/fixtures/seed.yaml")
+}
+
+test "config accepts the two exact variables and no arguments" {
+    provide { std.sys.Env.Test } {
+        set_valid_env()
+        assert config_accepted()
+    }
+}
+
+test "config requires both variables" {
+    provide { std.sys.Env.Test } {
+        set_valid_env()
+        std.sys.Env.Test.unset("OAUTH2_CONFORMANCE_MODE")
+        assert !config_accepted()
+    }
+    provide { std.sys.Env.Test } {
+        set_valid_env()
+        std.sys.Env.Test.unset("OAUTH2_CONFORMANCE_SEED")
+        assert !config_accepted()
+    }
+}
+
+test "config requires mode to be exactly one" {
+    for value in ["", "0", "true", "1 ", "01", "1\n"] {
+        provide { std.sys.Env.Test } {
+            set_valid_env()
+            std.sys.Env.Test.set("OAUTH2_CONFORMANCE_MODE", value)
+            std.test.assert_eq("mode '$value'", config_accepted(), false)
+        }
+    }
+}
+
+test "config compares the seed path literally" {
+    for path in [
+        "",
+        "seed.yaml",
+        "./seed.yaml",
+        "/fixtures//seed.yaml",
+        "//fixtures/seed.yaml",
+        "/fixtures/./seed.yaml",
+        "/fixtures/../fixtures/seed.yaml",
+        "/fixtures/seed.yaml/",
+        " /fixtures/seed.yaml",
+        "/fixtures/seed.yaml ",
+        "/fixtures/seed.yaml\n",
+        "/fixtures/Seed.yaml",
+        "/fixtures/seed.yaml.bak",
+        "/other/fixtures/seed.yaml",
+    ] {
+        provide { std.sys.Env.Test } {
+            set_valid_env()
+            std.sys.Env.Test.set("OAUTH2_CONFORMANCE_SEED", path)
+            std.test.assert_eq("path '$path'", config_accepted(), false)
+        }
+    }
+}
+
+test "config refuses each forbidden variable even when empty" {
+    for name in [
+        "APP_ENV", "ENV", "DATABASE_URL", "SECRETS_FILE",
+        "ISSUER", "HOST", "BIND_ADDR", "PORT",
+    ] {
+        for value in ["", "synthetic"] {
+            provide { std.sys.Env.Test } {
+                set_valid_env()
+                std.sys.Env.Test.set(name, value)
+                std.test.assert_eq(name, config_accepted(), false)
+            }
+        }
+    }
+}
+
+test "config refuses any argument" {
+    for argument in ["", "serve", "--help"] {
+        provide { std.sys.Env.Test } {
+            set_valid_env()
+            std.sys.Env.Test.push_arg(argument)
+            std.test.assert_eq("argument '$argument'", config_accepted(), false)
+        }
+    }
+}
+
+test "config treats non UTF-8 entries as present" {
+    let raw: [u8; 2] = [255, 254]
+    provide { std.sys.Env.Test } {
+        set_valid_env()
+        std.sys.Env.Test.set_bytes("PORT", raw)?
+        assert !config_accepted()
+    }
+    provide { std.sys.Env.Test } {
+        set_valid_env()
+        std.sys.Env.Test.push_arg_bytes(raw)
+        assert !config_accepted()
+    }
+}

@@ -1,0 +1,299 @@
+namespace trial
+
+// All values are synthetic. The IDs differ from the pinned fixture on purpose,
+// so that nothing can pass by recognising a name.
+
+priv fn public_client(id: str, uri: str) -> str {
+    "{client_id: $id, public: true, token_endpoint_auth_method: none, redirect_uris: ['$uri'], grant_types: [authorization_code]}"
+}
+
+priv fn seed_owner(name: str, consent: str) -> str {
+    "{username: $name, password: synthetic-$name, auto_approve_clients: [$consent]}"
+}
+
+priv fn seed_doc(clients: str, users: str) -> str {
+    "{issuer: 'http://localhost:8080', clients: [$clients], users: [$users]}"
+}
+
+priv fn two_selection() -> Selection {
+    Selection { client_id: "app-two", redirect_uri: "https://two.example/cb", owner: "bob" }
+}
+
+priv fn two_client() -> str { public_client("app-two", "https://two.example/cb") }
+
+priv fn with_top(extra: str) -> str {
+    let app = two_client()
+    let bob = seed_owner("bob", "app-two")
+    "{issuer: 'http://localhost:8080', clients: [$app], users: [$bob], $extra}"
+}
+
+priv fn with_issuer(issuer: str) -> str {
+    let app = two_client()
+    let bob = seed_owner("bob", "app-two")
+    "{issuer: $issuer, clients: [$app], users: [$bob]}"
+}
+
+priv fn with_client(extra: str) -> str {
+    let app = two_client()
+    let bob = seed_owner("bob", "app-two")
+    seed_doc("$app, $extra", bob)
+}
+
+priv fn with_user(extra: str) -> str {
+    let app = two_client()
+    let bob = seed_owner("bob", "app-two")
+    seed_doc(app, "$bob, $extra")
+}
+
+priv fn seed_refused(text: str) -> bool {
+    try {
+        let _ = parse_seed(text)?
+        false
+    } catch {
+        SeedError.Unusable => true
+    }
+}
+
+// True only when the document is valid AND the selection is not satisfied.
+priv fn valid_but_unusable(text: str) -> bool {
+    try {
+        let seed = parse_seed(text)?
+        !seed_usable(seed, two_selection())
+    } catch {
+        SeedError.Unusable => false
+    }
+}
+
+test "seed keeps admitted callbacks, owners and the consent intersection" {
+    let one = public_client("app-one", "https://one.example/cb")
+    let scoped = "{client_id: app-scoped, public: true, token_endpoint_auth_method: none, redirect_uris: ['https://scoped.example/cb'], grant_types: [authorization_code], scopes: [read]}"
+    let two = two_client()
+    let carol = seed_owner("carol", "app-one")
+    let bob = seed_owner("bob", "app-scoped, app-two, app-missing, app-one")
+    let text = seed_doc("$one, $scoped, $two", "$carol, $bob")
+    let seed = parse_seed(text)?
+
+    assert seed.clients.len() == 2
+    assert seed.clients[0].id == "app-one"
+    assert seed.clients[0].redirect_uri == "https://one.example/cb"
+    assert seed.clients[1].id == "app-two"
+    assert seed.clients[1].redirect_uri == "https://two.example/cb"
+    assert seed.skipped_clients == 1
+
+    assert seed.owners.len() == 2
+    assert seed.owners[0].username == "carol"
+    assert seed.owners[0].consent.len() == 1
+    assert seed.owners[0].consent[0] == "app-one"
+    assert seed.owners[1].username == "bob"
+    let password_kept = seed.owners[1].password == "synthetic-bob"
+    assert password_kept
+    assert seed.owners[1].consent.len() == 2
+    assert seed.owners[1].consent[0] == "app-two"
+    assert seed.owners[1].consent[1] == "app-one"
+
+    assert seed_usable(seed, two_selection())
+}
+
+test "seed usability needs the exact client, callback, owner and consent" {
+    let app = two_client()
+    let other = public_client("app-one", "https://two.example/cb")
+    let moved = public_client("app-two", "https://two.example/cb/")
+    let scoped = "{client_id: app-two, public: true, token_endpoint_auth_method: none, redirect_uris: ['https://two.example/cb'], grant_types: [authorization_code], scopes: [read]}"
+    let bob = seed_owner("bob", "app-two")
+    let bob_none = seed_owner("bob", "")
+    let bob_other = seed_owner("bob", "app-one")
+    let carol = seed_owner("carol", "app-two")
+
+    // Only the other owner consents, in either order.
+    assert valid_but_unusable(seed_doc(app, "$carol, $bob_none"))
+    assert valid_but_unusable(seed_doc(app, "$bob_none, $carol"))
+    // Selected owner missing.
+    assert valid_but_unusable(seed_doc(app, carol))
+    // Selected client missing, although another client has its callback.
+    assert valid_but_unusable(seed_doc(other, bob))
+    // Required callback only on another client.
+    assert valid_but_unusable(seed_doc("$moved, $other", bob))
+    // Consent for another loaded client only.
+    assert valid_but_unusable(seed_doc("$app, $other", bob_other))
+    // Selected client skipped, so consent naming it confers nothing.
+    assert valid_but_unusable(seed_doc("$scoped, $other", bob))
+    // Consent list absent.
+    assert valid_but_unusable(seed_doc(app, "{username: bob, password: synthetic}"))
+}
+
+test "seed skips each unsupported registration whole" {
+    let base = "client_id: app-extra"
+    let none = "token_endpoint_auth_method: none"
+    let code = "grant_types: [authorization_code]"
+    let https = "redirect_uris: ['https://extra.example/cb']"
+    let supported = "$base, public: true, $none, $code, $https"
+    let public_none = "$base, public: true, $none"
+    let cases = [
+        "{$base, $none, $code, $https}",
+        "{$base, public: false, $none, $code, $https}",
+        "{$base, public: true, $code, $https}",
+        "{$public_none, $https}",
+        "{$public_none, grant_types: [], $https}",
+        "{$public_none, grant_types: [authorization_code, refresh_token], $https}",
+        "{$public_none, grant_types: [client_credentials], $https}",
+        "{$base, public: false, token_endpoint_auth_method: client_secret_basic, client_secret: synthetic, $code, $https}",
+        "{$base, public: false, token_endpoint_auth_method: private_key_jwt, jwks: {keys: [{kty: EC}]}, $code, $https}",
+        "{$base, public: false, token_endpoint_auth_method: tls_client_auth, tls_client_auth_subject_dn: 'CN=synthetic', $code, $https}",
+        "{$public_none, $code, redirect_uris: ['http://127.0.0.1:9000/cb']}",
+        "{$public_none, $code, redirect_uris: ['http://localhost:9000/cb']}",
+        "{$public_none, $code, redirect_uris: ['http://extra.example/cb']}",
+        "{$public_none, $code, redirect_uris: ['com.example.app:/cb']}",
+        "{$public_none, $code, redirect_uris: ['https://extra.example/a', 'https://extra.example/b']}",
+        "{$supported, scopes: [read]}",
+        "{$supported, post_logout_redirect_uris: ['https://extra.example/bye']}",
+        "{$supported, backchannel_logout_uri: 'http://127.0.0.1:9000/logout'}",
+        "{$supported, tls_client_certificate_bound_access_tokens: true}",
+        "{$supported, extra_feature: true}",
+    ]
+    let index: u64 = 0
+    for extra in cases {
+        let text = with_client(extra)
+        let seed = parse_seed(text)?
+        std.test.assert_eq("loaded, case $index", seed.clients.len(), 1)
+        std.test.assert_eq("skipped, case $index", seed.skipped_clients, 1)
+        assert seed.clients[0].id == "app-two"
+        index = index + 1
+    }
+}
+
+test "seed admits a supported registration that carries only a label" {
+    let named = "{client_id: app-named, name: Label, public: true, token_endpoint_auth_method: none, redirect_uris: ['https://named.example/cb'], grant_types: [authorization_code]}"
+    let text = with_client(named)
+    let seed = parse_seed(text)?
+    assert seed.clients.len() == 2
+    assert seed.clients[1].id == "app-named"
+    assert seed.skipped_clients == 0
+}
+
+test "seed version may be absent or integer one" {
+    let absent = with_top("")
+    let first = parse_seed(absent)?
+    assert seed_usable(first, two_selection())
+    let explicit = with_top("seed_version: 1")
+    let second = parse_seed(explicit)?
+    assert seed_usable(second, two_selection())
+
+    for extra in [
+        "seed_version: 2",
+        "seed_version: 0",
+        "seed_version: '1'",
+        "seed_version: null",
+    ] {
+        std.test.assert_eq(extra, seed_refused(with_top(extra)), true)
+    }
+}
+
+test "seed requires the exact issuer" {
+    for issuer in [
+        "'https://localhost:8080'",
+        "'http://127.0.0.1:8080'",
+        "'http://localhost:8080/'",
+        "'http://localhost:8081'",
+        "8080",
+        "null",
+    ] {
+        std.test.assert_eq(issuer, seed_refused(with_issuer(issuer)), true)
+    }
+    let app = two_client()
+    let bob = seed_owner("bob", "app-two")
+    assert seed_refused("{clients: [$app], users: [$bob]}")
+}
+
+test "seed refuses signing keys, duplicate keys, aliases and bad documents" {
+    let index: u64 = 0
+    for extra in [
+        "signingKeys: [{kid: synthetic, alg: RS256}]",
+        "signingKeys: synthetic",
+        "issuer: 'http://localhost:8080'",
+        "\"issuer\": 'http://localhost:8080'",
+        "seed_version: 1, seed_version: 1",
+        "extra_a: 1, extra_a: 2",
+        "extra_a: {k: 1, k: 2}",
+        "extra_a: &v 1, extra_b: *v",
+        "extra_a: &r [*r]",
+        "extra_a: *missing",
+    ] {
+        std.test.assert_eq("top case $index", seed_refused(with_top(extra)), true)
+        index = index + 1
+    }
+
+    let valid = with_top("")
+    assert seed_refused("$valid\n---\n$valid\n")
+    assert seed_refused("")
+    assert seed_refused("# nothing\n")
+    assert seed_refused("- one\n")
+    assert seed_refused("one\n")
+    assert seed_refused("{issuer: ")
+}
+
+test "seed aborts on an invalid client beside a usable one" {
+    let uri = "redirect_uris: ['https://extra.example/cb']"
+    let cases = [
+        "synthetic",
+        "{public: true, $uri}",
+        "{client_id: '', $uri}",
+        "{client_id: 7, $uri}",
+        "{client_id: app-extra}",
+        "{client_id: app-extra, redirect_uris: []}",
+        "{client_id: app-extra, redirect_uris: 'https://extra.example/cb'}",
+        "{client_id: app-extra, redirect_uris: [7]}",
+        "{client_id: app-extra, public: 'true', $uri}",
+        "{client_id: app-extra, grant_types: authorization_code, $uri}",
+        "{client_id: app-extra, grant_types: [synthetic], $uri}",
+        "{client_id: app-extra, public: true, client_secret: synthetic, $uri}",
+        "{client_id: app-extra, token_endpoint_auth_method: client_secret_post, $uri}",
+        "{client_id: app-two, $uri}",
+        "{client_id: app-two, scopes: [read], $uri}",
+    ]
+    let index: u64 = 0
+    for extra in cases {
+        std.test.assert_eq("client case $index", seed_refused(with_client(extra)), true)
+        index = index + 1
+    }
+    let bob = seed_owner("bob", "app-two")
+    assert seed_refused(seed_doc("", bob))
+    assert seed_refused("{issuer: 'http://localhost:8080', users: [$bob]}")
+    assert seed_refused("{issuer: 'http://localhost:8080', clients: {}, users: [$bob]}")
+}
+
+test "seed validates every owner record" {
+    let typed = "{username: dan, password: synthetic, email: dan@example.invalid, acr_levels: ['urn:test:acr'], scopes: []}"
+    let text = with_user(typed)
+    let seed = parse_seed(text)?
+    assert seed.owners.len() == 2
+    assert seed.owners[1].username == "dan"
+    assert seed.owners[1].consent.len() == 0
+
+    let ok = "username: dan, password: synthetic"
+    let cases = [
+        "synthetic",
+        "{password: synthetic}",
+        "{username: '', password: synthetic}",
+        "{username: 7, password: synthetic}",
+        "{username: dan}",
+        "{username: dan, password: ''}",
+        "{username: dan, password: 7}",
+        "{$ok, email: 7}",
+        "{$ok, acr_levels: synthetic}",
+        "{$ok, acr_levels: [7]}",
+        "{$ok, auto_approve_clients: app-two}",
+        "{$ok, auto_approve_clients: [7]}",
+        "{$ok, scopes: read}",
+        "{$ok, extra_field: true}",
+        "{username: bob, password: synthetic}",
+    ]
+    let index: u64 = 0
+    for extra in cases {
+        std.test.assert_eq("user case $index", seed_refused(with_user(extra)), true)
+        index = index + 1
+    }
+    let app = two_client()
+    assert seed_refused(seed_doc(app, ""))
+    assert seed_refused("{issuer: 'http://localhost:8080', clients: [$app]}")
+    assert seed_refused("{issuer: 'http://localhost:8080', clients: [$app], users: {}}")
+}

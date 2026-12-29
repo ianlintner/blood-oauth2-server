@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Runs only inside the hardened containers started by ci/check.sh.
-# Uses bash, coreutils, Python 3 and the mounted toolchains.
+# Uses bash, coreutils, diffutils, Python 3 and the mounted toolchains.
 set -euo pipefail
 
 die() { printf 'isolated: %s\n' "$1" >&2; exit 1; }
 [[ -d /src && -d /scratch ]] || die 'not inside a check container'
 [[ $(id -u) != 0 ]] || die 'root user'
 
-export HOME=/scratch/home XDG_CACHE_HOME=/scratch/cache TMPDIR=/scratch/tmp
+export HOME=/scratch/home XDG_CACHE_HOME=/scratch/home/.cache TMPDIR=/scratch/tmp
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR" /scratch/work
 cp -R /src/. /scratch/work/
 cd /scratch/work
+
+# Private, writable copy of the package store. Set only for native roles.
+store=
 
 check_isolation() {
   python3 -I - <<'PY'
@@ -69,11 +72,33 @@ print("isolation: loopback only, no default route, ENETUNREACH, sentinel ok")
 PY
 }
 
+check_no_listener() {
+  python3 -I - <<'PY'
+import sys
+
+for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        with open(path) as handle:
+            rows = [line.split() for line in handle][1:]
+    except FileNotFoundError:
+        continue
+    if any(row[3] == "0A" for row in rows):
+        sys.exit("startup: a TCP listener is open")
+print("startup: no TCP listener")
+PY
+}
+
+# The sources, lock and package store must stay as they were mounted.
 unchanged() {
-  local file
-  for file in package.blood package.lock main.blood main_tests.blood; do
-    [[ $(sha256sum <"$file") == "$(sha256sum <"/src/$file")" ]] || die "$file changed"
+  local file entry
+  for file in /src/*.blood /src/package.lock; do
+    [[ $(sha256sum <"${file##*/}") == "$(sha256sum <"$file")" ]] || die "${file##*/} changed"
   done
+  if [[ -n $store ]]; then
+    for entry in /package-store/* /package-store/.[!.]*; do
+      diff -r -- "$entry" "$store/${entry##*/}" >/dev/null || die 'package store changed'
+    done
+  fi
 }
 
 step() {
@@ -91,19 +116,33 @@ check_blood_version() { # expected version
   fi
 }
 
-check_native() { # clang, lld, glibc and Blood versions
+# Toolchain checks, offline package fetch, cold and frozen checks, and lint.
+prepare_native() { # clang, lld, glibc and Blood versions, store path under HOME
   export PATH=/blood:$PATH BLOOD_TOOLCHAIN=local BLOOD_NO_VERDICT_CACHE=1
   [[ $(clang --version) == *"clang version $1"* ]] || die 'clang version'
   [[ $(ld.lld --version) == *"LLD $2"* ]] || die 'lld version'
   [[ $(python3 -I -c 'import os; print(os.confstr("CS_GNU_LIBC_VERSION"))') == "glibc $3" ]] \
     || die 'glibc version'
   check_blood_version "$4"
+  [[ -d /package-store && ! -e /contract ]] || die 'native mounts'
+  # Blood accepts only a store owned by the current user.
+  store=$HOME/$5
+  mkdir -p "$store"
+  cp -R /package-store/. "$store/"
   unchanged
 
   step blood pkg fetch --offline
   step blood check
   step blood check --frozen
   step blood lint
+}
+
+build_server() {
+  step blood build --frozen -o /scratch/server
+}
+
+check_native() { # arguments of prepare_native
+  prepare_native "$@"
 
   local log=$TMPDIR/native-test.log status=0 found=0 line
   local summary='^ok listed=[0-9]+ picked=([1-9][0-9]*) executed=([0-9]+) passed=([0-9]+) failed=0 skipped=0 refused=0$'
@@ -119,12 +158,25 @@ check_native() { # clang, lld, glibc and Blood versions
   ((found == 1)) || die 'native tests did not all execute'
   unchanged
 
-  step blood build --frozen -o /scratch/server
+  build_server
+  # Without any configuration the program must refuse to start.
   local output
-  output=$(/scratch/server) || die 'built program exited with a failure'
-  [[ $output == 'bootstrap only: no service' ]] || die 'unexpected program output'
+  status=0
+  output=$(env -i /scratch/server 2>&1) || status=$?
+  ((status >= 1 && status <= 125)) || die 'unconfigured launch was not refused'
+  [[ $output == 'startup refused: invalid configuration' ]] || die 'unexpected program output'
   unchanged
   printf 'native: pass\n'
+}
+
+check_startup() { # canonical or synthetic, then arguments of prepare_native
+  local phase=$1
+  shift
+  prepare_native "$@"
+  build_server
+  /node/bin/node test/startup.mjs "$phase"
+  unchanged
+  check_no_listener
 }
 
 check_node() { # Node.js and pnpm versions
@@ -157,7 +209,8 @@ check_node() { # Node.js and pnpm versions
 
 case ${1:-} in
   isolation) check_isolation ;;
-  native) check_native "$2" "$3" "$4" "$5" ;;
+  native) check_native "$2" "$3" "$4" "$5" "$6" ;;
+  startup) check_startup "$2" "$3" "$4" "$5" "$6" "$7" ;;
   node) check_node "$2" "$3" ;;
   control)
     export PATH=/node/bin:$PATH

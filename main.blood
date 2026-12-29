@@ -1,8 +1,87 @@
 namespace trial
 
-pub fn bootstrap_status() -> str { "bootstrap only: no service" }
+/// Everything a launch emits. Neither stream ever carries a seed value.
+pub struct StartupReport { pub code: u8, pub out: str, pub err: str }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let status = bootstrap_status()
-    std.sys.Stdio.write_out("$status\n")?
+/// What the trial requires the seed to provide.
+pub fn pinned_selection() -> Selection {
+    Selection {
+        client_id: "client-public",
+        redirect_uri: "https://client.example/callback",
+        owner: "alice",
+    }
+}
+
+/// Readiness needs both. No listener exists at this stage, so this stays an
+/// internal predicate, checked in isolation.
+priv fn is_ready(seed_applied: bool, handlers_initialized: bool) -> bool {
+    seed_applied && handlers_initialized
+}
+
+priv fn refused(reason: str) -> StartupReport {
+    StartupReport { code: 1, out: "", err: "startup refused: $reason\n" }
+}
+
+priv fn joined(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    out
+}
+
+priv fn warning_lines(seed: Seed) -> str {
+    let out: str = ""
+    if seed.skipped_clients > 0 {
+        let count = seed.skipped_clients
+        out.push("warning: skipped unsupported client registrations: $count\n")
+    }
+    if seed.disabled_sections.len() > 0 {
+        let names = joined(seed.disabled_sections)
+        out.push("warning: disabled optional sections: $names\n")
+    }
+    if seed.unknown_sections.len() > 0 {
+        let names = joined(seed.unknown_sections)
+        out.push("warning: ignored unknown top-level sections: $names\n")
+    }
+    out
+}
+
+pub fn seed_report(bytes: [u8], want: Selection) -> StartupReport {
+    try {
+        let seed = parse_seed(bytes)?
+        if seed_usable(seed, want) {
+            StartupReport {
+                code: 0,
+                out: "seed accepted; no service started\n",
+                err: warning_lines(seed),
+            }
+        } else {
+            refused("unusable seed")
+        }
+    } catch {
+        SeedError.Unusable => refused("unusable seed")
+    }
+}
+
+pub fn startup() -> StartupReport needs { std.sys.Env, std.sys.Fs } {
+    if !config_accepted() { return refused("invalid configuration") }
+    try {
+        let content = std.sys.Fs.read_regular_bounded(seed_path(), seed_limit())?
+        seed_report(content, pinned_selection())
+    } catch {
+        std.sys.IoError { .. } => refused("unusable seed")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let report = startup()
+    try {
+        std.sys.Stdio.write_err_bytes(report.err)?
+        std.sys.Stdio.write_out(report.out)?
+        report.code
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
 }

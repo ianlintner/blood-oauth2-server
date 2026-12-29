@@ -1,0 +1,553 @@
+// Black-box startup acceptance for the seed stage. Test code only.
+// Program input and output are never printed: only case names and failed check codes.
+//
+// The only seed value that may start the server is the literal /fixtures/seed.yaml.
+// Run each phase in its own isolated non-root invocation:
+//   node test/startup.mjs canonical   original mounted read-only at that path
+//   node test/startup.mjs synthetic   empty disposable tmpfs at /fixtures, no original
+import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  accessSync, chmodSync, constants, lstatSync, mkdirSync, mkdtempSync,
+  readdirSync, readFileSync, rmSync, statfsSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+const SERVER = '/scratch/server';
+const FIXTURES = '/fixtures';
+const SEED = '/fixtures/seed.yaml';
+const CANONICAL_SHA256 = '956308b768e0f507c37e9906dbcebd5e6a65039cfed39ae3a6da153d821dc991';
+const TMPFS_MAGIC = 0x01021994;
+
+const ACCEPTED = 'seed accepted; no service started\n';
+const BAD_CONFIG = 'startup refused: invalid configuration\n';
+const BAD_SEED = 'startup refused: unusable seed\n';
+const skipped = (count) => `warning: skipped unsupported client registrations: ${count}`;
+const disabled = (names) => `warning: disabled optional sections: ${names}`;
+const unknown = (names) => `warning: ignored unknown top-level sections: ${names}`;
+const ok = (...warnings) => ({ accepted: true, warnings });
+const no = (stderr) => ({ accepted: false, stderr });
+
+const ISSUER = 'http://localhost:8080';
+const REDIRECT = 'https://client.example/callback';
+const OWNER = 'alice';
+const FAKE = `test-only-${randomBytes(8).toString('hex')}`;
+
+const client = (id = 'client-public') => ({
+  client_id: id,
+  public: true,
+  token_endpoint_auth_method: 'none',
+  redirect_uris: [REDIRECT],
+  grant_types: ['authorization_code'],
+});
+const user = (name = OWNER, consent = ['client-public']) => ({
+  username: name,
+  password: FAKE,
+  auto_approve_clients: consent,
+});
+
+// JSON output is valid YAML 1.2.
+const doc = (change = () => {}) => {
+  const seed = { issuer: ISSUER, clients: [client()], users: [user()] };
+  change(seed);
+  return `${JSON.stringify(seed, null, 2)}\n`;
+};
+
+const BLOCK = `issuer: ${ISSUER}
+clients:
+  - client_id: client-public
+    public: true
+    token_endpoint_auth_method: none
+    redirect_uris:
+      - ${REDIRECT}
+    grant_types:
+      - authorization_code
+users:
+  - username: ${OWNER}
+    password: ${FAKE}
+    auto_approve_clients:
+      - client-public
+`;
+
+const environment = (path = SEED) => ({
+  OAUTH2_CONFORMANCE_MODE: '1',
+  OAUTH2_CONFORMANCE_SEED: path,
+});
+
+// Process configuration and literal path checks against the read-only original.
+function canonicalCases(work) {
+  const cases = [];
+  const add = (name, env, expected, { args = [], cwd = work } = {}) =>
+    cases.push({ name, env, expected, args, cwd });
+
+  add('canonical accepted', environment(),
+    ok(skipped(11), disabled('mtls, protected_resources')));
+
+  // Each case changes one thing from the valid launch above.
+  for (const [label, value] of [
+    ['absent', undefined], ['empty', ''], ['zero', '0'], ['word', 'true'],
+    ['padded', '1 '], ['leading zero', '01'],
+  ]) {
+    const env = environment();
+    if (value === undefined) delete env.OAUTH2_CONFORMANCE_MODE;
+    else env.OAUTH2_CONFORMANCE_MODE = value;
+    add(`mode ${label}`, env, no(BAD_CONFIG));
+  }
+  add('seed variable absent', { OAUTH2_CONFORMANCE_MODE: '1' }, no(BAD_CONFIG));
+  add('seed variable empty', environment(''), no(BAD_CONFIG));
+  for (const name of [
+    'APP_ENV', 'ENV', 'DATABASE_URL', 'SECRETS_FILE', 'ISSUER', 'HOST', 'BIND_ADDR', 'PORT',
+  ]) {
+    for (const [label, value] of [['empty', ''], ['set', 'test-only']]) {
+      add(`forbidden ${name} ${label}`,
+        { ...environment(), [name]: value }, no(BAD_CONFIG));
+    }
+  }
+  for (const [label, args] of [
+    ['word', ['serve']], ['empty', ['']], ['option', ['--help']],
+  ]) {
+    add(`argument ${label}`, environment(), no(BAD_CONFIG), { args });
+  }
+
+  // Any other value is refused, even when it leads to the very same valid content.
+  const copy = join(work, 'copy.yaml');
+  place(copy, readFileSync(SEED));
+  const link = join(work, 'link.yaml');
+  symlinkSync(SEED, link);
+  for (const [label, path, cwd] of [
+    ['copy of the original', copy],
+    ['symlink to the original', link],
+    ['doubled slash', '/fixtures//seed.yaml'],
+    ['leading doubled slash', '//fixtures/seed.yaml'],
+    ['dot segment', '/fixtures/./seed.yaml'],
+    ['parent segment', '/fixtures/../fixtures/seed.yaml'],
+    ['relative name', 'seed.yaml', FIXTURES],
+    ['relative dot', './seed.yaml', FIXTURES],
+    ['trailing slash', `${SEED}/`],
+    ['leading space', ` ${SEED}`],
+    ['trailing space', `${SEED} `],
+    ['trailing newline', `${SEED}\n`],
+  ]) {
+    add(`seed value ${label}`, environment(path), no(BAD_CONFIG), { cwd });
+  }
+
+  return cases;
+}
+
+// Disposable inputs. Each case prepares an empty /fixtures immediately before launch.
+function syntheticCases(work) {
+  const cases = [];
+  const add = (name, prepare, expected, path = SEED) => cases.push({
+    name, prepare, expected, env: environment(path), args: [], cwd: work,
+  });
+  const accept = (name, content, ...warnings) =>
+    add(name, () => place(SEED, content), ok(...warnings));
+  const refuse = (name, content) => add(name, () => place(SEED, content), no(BAD_SEED));
+
+  // A valid alternate file that exists never replaces the literal path.
+  const alternate = (label, path, { fixture = true } = {}) => add(`seed value ${label}`, () => {
+    if (fixture) place(SEED, BLOCK);
+    mkdirSync(dirname(path), { recursive: true });
+    place(path, BLOCK);
+  }, no(BAD_CONFIG), path);
+  alternate('alternate beside the fixture', join(FIXTURES, 'alternate.yaml'));
+  alternate('alternate elsewhere', join(work, 'alternate.yaml'));
+  alternate('alternate while the fixture is absent', join(work, 'only.yaml'),
+    { fixture: false });
+  alternate('sibling extension', join(FIXTURES, 'seed.yml'));
+  alternate('suffixed name', `${SEED}.bak`);
+  alternate('other letter case', join(FIXTURES, 'Seed.yaml'));
+  alternate('ending in the literal path', join(work, 'nested', 'fixtures', 'seed.yaml'));
+
+  // Seed file access at the literal path.
+  add('seed file missing', () => {}, no(BAD_SEED));
+  add('seed path is a directory', () => mkdirSync(SEED), no(BAD_SEED));
+  add('seed file unreadable', () => {
+    place(SEED, BLOCK);
+    chmodSync(SEED, 0o000);
+    precondition(throws(() => readFileSync(SEED)), 'unreadable-file-is-unreadable');
+  }, no(BAD_SEED));
+
+  // Positive controls for the disposable inputs used below.
+  accept('block baseline', BLOCK);
+  accept('flow baseline', doc());
+  accept('version one', doc((s) => { s.seed_version = 1; }));
+  accept('typed optional owner fields', doc((s) => {
+    Object.assign(s.users[0], {
+      email: 'owner@example.invalid', acr_levels: ['urn:test:acr'], scopes: [],
+    });
+  }));
+
+  // Malformed documents.
+  refuse('empty file', '');
+  refuse('comment only', '# nothing\n');
+  refuse('sequence root', '- one\n');
+  refuse('scalar root', 'one\n');
+  refuse('unterminated quote', `${BLOCK}extra_a: "open\n`);
+  refuse('unterminated sequence', `${BLOCK}extra_a: [1, 2\n`);
+  refuse('second document', `${BLOCK}---\n${BLOCK}`);
+  refuse('invalid utf-8', Buffer.concat([
+    Buffer.from(`${BLOCK}extra_a: "`), Buffer.from([0xff, 0xfe]), Buffer.from('"\n'),
+  ]));
+
+  // Duplicate keys, anywhere in the document.
+  refuse('duplicate issuer', `${BLOCK}issuer: ${ISSUER}\n`);
+  refuse('duplicate quoted issuer', `${BLOCK}"issuer": ${ISSUER}\n`);
+  refuse('duplicate version', `seed_version: 1\nseed_version: 1\n${BLOCK}`);
+  refuse('duplicate client field',
+    BLOCK.replace('    public: true\n', '    public: true\n    public: true\n'));
+  refuse('duplicate owner field',
+    BLOCK.replace(`    password: ${FAKE}\n`,
+      `    password: ${FAKE}\n    password: ${FAKE}\n`));
+  refuse('duplicate unknown section', `${BLOCK}extra_a: 1\nextra_a: 2\n`);
+  refuse('duplicate inside unknown section', `${BLOCK}extra_a:\n  k: 1\n  k: 2\n`);
+
+  // Aliases.
+  refuse('alias in recognised section', BLOCK
+    .replace('client_id: client-public', 'client_id: &sel client-public')
+    .replace('      - client-public\n', '      - *sel\n'));
+  refuse('alias in unknown section', `${BLOCK}extra_a: &v 1\nextra_b: *v\n`);
+  refuse('merge alias', `${BLOCK}extra_a: &m\n  k: 1\nextra_b:\n  <<: *m\n`);
+  refuse('recursive alias', `${BLOCK}extra_a: &r [*r]\n`);
+  refuse('undefined alias', `${BLOCK}extra_a: *missing\n`);
+
+  // Version and issuer.
+  for (const [label, value] of [['two', 2], ['zero', 0], ['string', '1'], ['null', null]]) {
+    refuse(`version ${label}`, doc((s) => { s.seed_version = value; }));
+  }
+  refuse('issuer absent', doc((s) => { delete s.issuer; }));
+  for (const [label, value] of [
+    ['https', 'https://localhost:8080'], ['bind address', 'http://127.0.0.1:8080'],
+    ['trailing slash', `${ISSUER}/`], ['other port', 'http://localhost:8081'],
+    ['number', 8080],
+  ]) {
+    refuse(`issuer ${label}`, doc((s) => { s.issuer = value; }));
+  }
+  refuse('signing keys requested',
+    doc((s) => { s.signingKeys = [{ kid: 'test-only', alg: 'RS256' }]; }));
+  refuse('signing keys wrong type', doc((s) => { s.signingKeys = 'test-only'; }));
+
+  // Unsupported registrations: never usable as the selected client; skipped whole otherwise.
+  const unsupported = {
+    'public flag absent': (c) => { delete c.public; },
+    'public false': (c) => { c.public = false; },
+    'auth method absent': (c) => { delete c.token_endpoint_auth_method; },
+    'grant list absent': (c) => { delete c.grant_types; },
+    'grant list empty': (c) => { c.grant_types = []; },
+    'refresh grant': (c) => { c.grant_types.push('refresh_token'); },
+    'other grant': (c) => { c.grant_types = ['client_credentials']; },
+    confidential: (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'client_secret_basic';
+      c.client_secret = FAKE;
+    },
+    'private key jwt': (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'private_key_jwt';
+      c.jwks = { keys: [{ kty: 'EC' }] };
+    },
+    'tls client auth': (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'tls_client_auth';
+      c.tls_client_auth_subject_dn = 'CN=test-only';
+    },
+    'loopback redirect': (c) => { c.redirect_uris = ['http://127.0.0.1:9000/cb']; },
+    'localhost redirect': (c) => { c.redirect_uris = ['http://localhost:9000/cb']; },
+    'native redirect': (c) => { c.redirect_uris = ['com.example.app:/cb']; },
+    'two redirects': (c) => { c.redirect_uris.push('https://client.example/second'); },
+    scopes: (c) => { c.scopes = ['read']; },
+    'logout redirect': (c) => {
+      c.post_logout_redirect_uris = ['https://client.example/bye'];
+    },
+    'certificate bound tokens': (c) => {
+      c.tls_client_certificate_bound_access_tokens = true;
+    },
+    'unsupported field': (c) => { c.extra_feature = true; },
+  };
+  for (const [label, change] of Object.entries(unsupported)) {
+    refuse(`selected client ${label}`, doc((s) => { change(s.clients[0]); }));
+    accept(`extra client ${label}`, doc((s) => {
+      const extra = client('client-extra');
+      change(extra);
+      s.clients.push(extra);
+    }), skipped(1));
+  }
+  refuse('selected client fragment redirect',
+    doc((s) => { s.clients[0].redirect_uris = [`${REDIRECT}#part`]; }));
+  accept('two extra clients skipped', doc((s) => {
+    s.clients.push(
+      { ...client('client-extra-a'), scopes: ['read'] },
+      { ...client('client-extra-b'), grant_types: ['client_credentials'] },
+    );
+  }), skipped(2));
+
+  // The selected client must hold the exact required callback, not merely a usable one.
+  // Control: another HTTPS callback is itself a supported registration.
+  accept('extra client with another https callback', doc((s) => {
+    s.clients.push({
+      ...client('client-extra'), redirect_uris: ['https://client.example/other'],
+    });
+  }));
+  for (const [label, uri] of [
+    ['other path', 'https://client.example/other'],
+    ['other host', 'https://other.example/callback'],
+    ['added slash', `${REDIRECT}/`],
+    ['added query', `${REDIRECT}?extra=1`],
+    ['explicit default port', 'https://client.example:443/callback'],
+    ['other path case', 'https://client.example/Callback'],
+  ]) {
+    refuse(`selected callback replaced, ${label}`,
+      doc((s) => { s.clients[0].redirect_uris = [uri]; }));
+  }
+  refuse('required callback only on another client', doc((s) => {
+    s.clients[0].redirect_uris = ['https://client.example/other'];
+    s.clients.push(client('client-extra'));
+  }));
+
+  // Consent is bound to the loaded selected client and the selected seed owner.
+  accept('consent also names skipped and absent clients', doc((s) => {
+    s.clients.push({ ...client('client-extra'), scopes: ['read'] });
+    s.users[0].auto_approve_clients = ['client-extra', 'client-public', 'client-absent'];
+  }), skipped(1));
+  accept('selected owner listed second', doc((s) => {
+    s.users = [user('bob', []), user()];
+  }));
+  refuse('consent only from other owner', doc((s) => {
+    s.users = [user(OWNER, []), user('bob')];
+  }));
+  refuse('consent only from other owner listed first', doc((s) => {
+    s.users = [user('bob'), user(OWNER, [])];
+  }));
+  refuse('selected owner absent while other owner consents', doc((s) => {
+    s.users = [user('bob')];
+  }));
+  refuse('selected owner consents to another client only', doc((s) => {
+    s.clients.push(client('client-other'));
+    s.users = [user(OWNER, ['client-other']), user('bob')];
+  }));
+  refuse('consent only for skipped client', doc((s) => {
+    s.clients.push({ ...client('client-extra'), scopes: ['read'] });
+    s.users[0].auto_approve_clients = ['client-extra'];
+  }));
+  refuse('consent list absent', doc((s) => { delete s.users[0].auto_approve_clients; }));
+  refuse('consent list empty', doc((s) => { s.users[0].auto_approve_clients = []; }));
+  refuse('consent only for other loaded client', doc((s) => {
+    s.clients.push(client('client-other'));
+    s.users[0].auto_approve_clients = ['client-other'];
+  }));
+  refuse('selected client absent', doc((s) => {
+    s.clients = [client('client-other')];
+    s.users[0].auto_approve_clients = ['client-other'];
+  }));
+
+  // Invalid recognised records abort, even beside a usable client and owner.
+  refuse('clients absent', doc((s) => { delete s.clients; }));
+  refuse('clients empty', doc((s) => { s.clients = []; }));
+  refuse('clients not a list', doc((s) => { s.clients = {}; }));
+  refuse('client not a mapping', doc((s) => { s.clients.push('test-only'); }));
+  const badClients = {
+    'id absent': (c) => { delete c.client_id; },
+    'id empty': (c) => { c.client_id = ''; },
+    'id number': (c) => { c.client_id = 7; },
+    'redirects absent': (c) => { delete c.redirect_uris; },
+    'redirects empty': (c) => { c.redirect_uris = []; },
+    'redirects string': (c) => { c.redirect_uris = REDIRECT; },
+    'redirect number': (c) => { c.redirect_uris = [7]; },
+    'public string': (c) => { c.public = 'true'; },
+    'grants string': (c) => { c.grant_types = 'authorization_code'; },
+    'public with secret': (c) => { c.client_secret = FAKE; },
+    'secret method without secret': (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'client_secret_post';
+    },
+  };
+  for (const [label, change] of Object.entries(badClients)) {
+    refuse(`invalid client ${label}`, doc((s) => {
+      const extra = client('client-extra');
+      change(extra);
+      s.clients.push(extra);
+    }));
+  }
+  refuse('duplicate client identity', doc((s) => { s.clients.push(client()); }));
+  refuse('duplicate identity with skipped client', doc((s) => {
+    s.clients.push({ ...client(), scopes: ['read'] });
+  }));
+
+  refuse('users absent', doc((s) => { delete s.users; }));
+  refuse('users empty', doc((s) => { s.users = []; }));
+  refuse('users not a list', doc((s) => { s.users = {}; }));
+  refuse('user not a mapping', doc((s) => { s.users.push('test-only'); }));
+  const badUsers = {
+    'name absent': (u) => { delete u.username; },
+    'name empty': (u) => { u.username = ''; },
+    'name number': (u) => { u.username = 7; },
+    'password absent': (u) => { delete u.password; },
+    'password empty': (u) => { u.password = ''; },
+    'password number': (u) => { u.password = 7; },
+    'email number': (u) => { u.email = 7; },
+    'acr string': (u) => { u.acr_levels = 'test-only'; },
+    'acr number item': (u) => { u.acr_levels = [7]; },
+    'consent string': (u) => { u.auto_approve_clients = 'client-public'; },
+    'consent number item': (u) => { u.auto_approve_clients = [7]; },
+    'scopes string': (u) => { u.scopes = 'read'; },
+    'unknown field': (u) => { u.extra_field = true; },
+  };
+  for (const [label, change] of Object.entries(badUsers)) {
+    refuse(`invalid user ${label}`, doc((s) => {
+      const extra = user('bob', []);
+      change(extra);
+      s.users.push(extra);
+    }));
+  }
+  refuse('duplicate owner identity', doc((s) => { s.users.push(user()); }));
+
+  // Disabled optional capabilities and unknown sections: names only.
+  const mtls = {
+    client_ca: '-----BEGIN CERTIFICATE-----\ntest-only\n-----END CERTIFICATE-----\n',
+  };
+  const resources = [{
+    resource: 'https://api.example/test', scopes: [], allowed_clients: ['client-public'],
+  }];
+  accept('mtls not enabled', doc((s) => { s.mtls = mtls; }), disabled('mtls'));
+  accept('resources not enabled',
+    doc((s) => { s.protected_resources = resources; }), disabled('protected_resources'));
+  accept('one unknown section',
+    doc((s) => { s.telemetry_extra = { note: FAKE }; }), unknown('telemetry_extra'));
+  const first = `x_${randomBytes(4).toString('hex')}`;
+  const second = `y_${randomBytes(4).toString('hex')}`;
+  accept('two generated unknown sections', doc((s) => {
+    s[second] = [FAKE];
+    s[first] = FAKE;
+  }), unknown(`${second}, ${first}`));
+  accept('all warning kinds', doc((s) => {
+    s.clients.push({ ...client('client-extra'), scopes: ['read'] });
+    s.mtls = mtls;
+    s.protected_resources = resources;
+    s[first] = FAKE;
+  }), skipped(1), disabled('mtls, protected_resources'), unknown(first));
+
+  return cases;
+}
+
+class Precondition extends Error {}
+
+function precondition(holds, label) {
+  if (!holds) throw new Precondition(label);
+}
+
+function throws(action) {
+  try {
+    action();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// Creates a new file that this process cannot write when the server starts.
+function place(path, content) {
+  writeFileSync(path, content, { flag: 'wx' });
+  chmodSync(path, 0o444);
+  precondition(throws(() => accessSync(path, constants.W_OK)), 'fixture-read-only');
+}
+
+const canonicalDigest = () =>
+  createHash('sha256').update(readFileSync(SEED)).digest('hex');
+
+function requireCanonical() {
+  precondition(lstatSync(SEED).isFile(), 'canonical-regular-file');
+  precondition(throws(() => accessSync(SEED, constants.W_OK)), 'canonical-read-only');
+  precondition(canonicalDigest() === CANONICAL_SHA256, 'canonical-digest');
+}
+
+// Nothing is written or removed unless /fixtures is an empty tmpfs at the start.
+function requireDisposable() {
+  precondition(lstatSync(FIXTURES).isDirectory(), 'fixtures-directory');
+  precondition(statfsSync(FIXTURES).type === TMPFS_MAGIC, 'fixtures-tmpfs');
+  precondition(!throws(() => accessSync(FIXTURES, constants.W_OK | constants.X_OK)),
+    'fixtures-writable');
+  precondition(readdirSync(FIXTURES).length === 0, 'fixtures-empty');
+}
+
+function clearFixtures() {
+  for (const entry of readdirSync(FIXTURES)) {
+    rmSync(join(FIXTURES, entry), { recursive: true, force: true });
+  }
+}
+
+function sameLines(text, lines) {
+  if (lines.length === 0) return text === '';
+  if (!text.endsWith('\n')) return false;
+  const actual = text.slice(0, -1).split('\n').sort();
+  return JSON.stringify(actual) === JSON.stringify([...lines].sort());
+}
+
+function problems(result, expected) {
+  const found = [];
+  if (result.error) found.push(result.error.code === 'ETIMEDOUT' ? 'timeout' : 'spawn');
+  if (result.signal) found.push('signal');
+  if (expected.accepted) {
+    if (result.status !== 0) found.push('status');
+    if (result.stdout !== ACCEPTED) found.push('stdout');
+    if (!sameLines(result.stderr ?? '', expected.warnings)) found.push('stderr');
+  } else {
+    if (!(result.status >= 1 && result.status <= 125)) found.push('status');
+    if (result.stdout !== '') found.push('stdout');
+    if (result.stderr !== expected.stderr) found.push('stderr');
+  }
+  return found;
+}
+
+let work;
+let disposable = false;
+try {
+  const [phase, ...rest] = process.argv.slice(2);
+  precondition(['canonical', 'synthetic'].includes(phase) && rest.length === 0,
+    'phase-argument');
+  precondition(process.getuid() !== 0, 'non-root-user');
+  precondition(!throws(() => accessSync(SERVER, constants.X_OK)), 'server-executable');
+  if (phase === 'canonical') {
+    requireCanonical();
+  } else {
+    requireDisposable();
+    disposable = true;
+  }
+  work = mkdtempSync(join(tmpdir(), 'startup-'));
+
+  const cases = phase === 'canonical' ? canonicalCases(work) : syntheticCases(work);
+  precondition(new Set(cases.map((c) => c.name)).size === cases.length, 'unique-case-names');
+  let failed = 0;
+  for (const { name, prepare, env, args, cwd, expected } of cases) {
+    prepare?.();
+    const result = spawnSync(SERVER, args, {
+      env,
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+      killSignal: 'SIGKILL',
+      maxBuffer: 65536,
+    });
+    if (disposable) clearFixtures();
+    const found = problems(result, expected);
+    if (found.length > 0) {
+      failed += 1;
+      console.log(`FAIL ${name}: ${found.join(',')}`);
+    }
+  }
+  if (phase === 'canonical') {
+    precondition(canonicalDigest() === CANONICAL_SHA256, 'canonical-unchanged');
+  }
+  console.log(
+    `phase=${phase} cases=${cases.length} passed=${cases.length - failed} failed=${failed}`,
+  );
+  process.exitCode = cases.length > 0 && failed === 0 ? 0 : 1;
+} catch (error) {
+  const label = error instanceof Precondition ? error.message : error.code ?? error.name;
+  console.log(`ERROR ${label}`);
+  process.exitCode = 2;
+} finally {
+  if (disposable) clearFixtures();
+  if (work) rmSync(work, { recursive: true, force: true });
+}
