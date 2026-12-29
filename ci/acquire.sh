@@ -126,10 +126,54 @@ contract_git() {
   anonymous git -C "$root/contract" -c credential.helper= -c core.hooksPath=/dev/null "$@"
 }
 
+# Fetches the locked Blood package with the pinned Blood release, from private
+# copies of the manifest and lock and with a new HOME. The caller must have
+# verified the release, manifest and lock first. Only the package content and
+# its three receipts are kept, not the Git cache. check.sh verifies them.
+prepare_package_store() {
+  local home=$work/pkg/home package=$work/pkg/package file hash found store relative
+  local -a receipts
+  mkdir -p "$home/.cache" "$package"
+  cp -- "$repo/package.blood" "$repo/package.lock" "$package/"
+
+  (
+    cd -- "$package"
+    anonymous env PATH="$root/blood:$PATH" HOME="$home" XDG_CACHE_HOME="$home/.cache" \
+      BLOOD_TOOLCHAIN=local BLOOD_NO_VERDICT_CACHE=1 \
+      GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
+      GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1= \
+      "$root/blood/blood" pkg fetch
+  ) || die 'package fetch failed'
+  for file in package.blood package.lock; do
+    cmp -s -- "$repo/$file" "$package/$file" || die "package fetch changed $file"
+  done
+
+  # The content directory is named after the locked hash.
+  hash=$(sed -n 's/^ *hash: "blake3:\([0-9a-f]*\)"$/\1/p' "$repo/package.lock")
+  [[ $hash =~ ^[0-9a-f]{64}$ ]] || die 'expected exactly one locked package'
+  found=$(find "$home" -type d -name "$hash")
+  [[ -n $found && $found != *$'\n'* ]] || die 'package store location'
+  store=${found%/*}
+  relative=${store#"$home"/}
+  [[ $relative != "$store" ]] || die 'package store location'
+
+  receipts=("$store"/.git-* "$store"/.tag-* "$store"/.ws-*)
+  ((${#receipts[@]} == 3)) || die 'package receipts'
+  for file in "${receipts[@]}"; do
+    [[ -f $file && ! -L $file ]] || die 'package receipts'
+  done
+
+  cp -a -- "$found" "${receipts[@]}" "$root/package-store/"
+  chmod -R u+w,a+rX,go-w "$root/package-store"
+  printf '%s\n' "$relative" >"$root/package-store.path"
+}
+
 url=$(pin .contract.repo)
 revision=$(pin .contract.revision)
 [[ $url == https://* ]] || die 'a source is not HTTPS'
 mkdir "$root/contract" "$root/blood" "$root/node" "$root/pnpm" "$root/package-store"
+: >"$root/package-store.path"
 contract_git init --quiet
 contract_git fetch --quiet --depth=1 --no-tags "$url" "$revision"
 contract_git checkout --quiet --detach "$revision"
@@ -152,16 +196,18 @@ tar -xzf "$work/pnpm.tgz" --no-same-owner -C "$root/pnpm" --strip-components=1
 # Containers run under other user IDs and need read access to the mounted trees.
 chmod -R a+rX,go-w "$root/contract" "$root/blood" "$root/node" "$root/pnpm" \
   "$root/package-store"
-chmod a+r "$root/inputs.json"
+chmod a+r "$root/inputs.json" "$root/package-store.path"
 
 image=$(pin .common.image)
 anonymous_pull "$work/client" "$DOCKER_HOST" "$image"
 
-# Everything that the dependency installation executes is verified first.
+# Everything that the dependency steps execute or read is verified first.
 TRIAL_INPUTS=$root bash "$repo/ci/check.sh" verify-tools
 
-# The package store stays on scratch so that nothing but node_modules is added
-# to the contract checkout.
+prepare_package_store
+
+# The pnpm store stays on scratch so that nothing but node_modules is added to
+# the contract checkout.
 memory=$(pin .common.memory)
 timeout --kill-after=10 600 docker run --rm --name "$run-install" \
   --label "bootstrap.run=$run" --pull never --platform linux/amd64 \

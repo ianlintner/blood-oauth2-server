@@ -1,5 +1,87 @@
 namespace trial
 
-test "bootstrap status states that no service exists" {
-    assert bootstrap_status() == "bootstrap only: no service"
+priv fn report_selection() -> Selection {
+    Selection { client_id: "app-main", redirect_uri: "https://main.example/cb", owner: "erin" }
+}
+
+priv fn report_doc(extra: str) -> str {
+    let app = "{client_id: app-main, public: true, token_endpoint_auth_method: none, redirect_uris: ['https://main.example/cb'], grant_types: [authorization_code]}"
+    let erin = "{username: erin, password: synthetic-erin, auto_approve_clients: [app-main]}"
+    "{issuer: 'http://localhost:8080', clients: [$app], users: [$erin]$extra}"
+}
+
+test "readiness needs both applied seed and initialized handlers" {
+    assert is_ready(true, true)
+    assert !is_ready(true, false)
+    assert !is_ready(false, true)
+    assert !is_ready(false, false)
+}
+
+test "pinned selection is the trial client, callback and owner" {
+    let want = pinned_selection()
+    assert want.client_id == "client-public"
+    assert want.redirect_uri == "https://client.example/callback"
+    assert want.owner == "alice"
+}
+
+test "accepted seed reports only the value-free marker" {
+    let text = report_doc("")
+    let report = seed_report(text, report_selection())
+    assert report.code == 0
+    assert report.out == "seed accepted; no service started\n"
+    assert report.err == ""
+}
+
+test "warnings carry counts and section names but no values" {
+    let text = "{issuer: 'http://localhost:8080', clients: [{client_id: app-main, public: true, token_endpoint_auth_method: none, redirect_uris: ['https://main.example/cb'], grant_types: [authorization_code]}, {client_id: app-skip, redirect_uris: ['https://skip.example/cb']}], users: [{username: erin, password: synthetic-erin, auto_approve_clients: [app-main]}], mtls: {client_ca: '-----BEGIN CERTIFICATE----- synthetic'}, protected_resources: [], zeta: synthetic-value, alpha: [synthetic-value]}"
+    let report = seed_report(text, report_selection())
+    assert report.code == 0
+    assert report.out == "seed accepted; no service started\n"
+    assert report.err == "warning: skipped unsupported client registrations: 1\nwarning: disabled optional sections: mtls, protected_resources\nwarning: ignored unknown top-level sections: zeta, alpha\n"
+}
+
+test "an unknown section name cannot add log lines" {
+    let extra = r#", "a\nb c": 1"#
+    let text = report_doc(extra)
+    let report = seed_report(text, report_selection())
+    assert report.code == 0
+    assert report.err == "warning: ignored unknown top-level sections: a_b_c\n"
+}
+
+test "invalid and unusable seeds give the same controlled refusal" {
+    let invalid = report_doc(", seed_version: 2")
+    let first = seed_report(invalid, report_selection())
+    assert first.code != 0
+    assert first.code <= 125
+    assert first.out == ""
+    assert first.err == "startup refused: unusable seed\n"
+
+    let unusable = report_doc("")
+    let second = seed_report(unusable, pinned_selection())
+    assert second.code != 0
+    assert second.code <= 125
+    assert second.out == ""
+    assert second.err == "startup refused: unusable seed\n"
+}
+
+test "startup checks configuration before reading the seed" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        let report = startup()
+        assert report.code != 0
+        assert report.code <= 125
+        assert report.out == ""
+        assert report.err == "startup refused: invalid configuration\n"
+    }
+}
+
+test "startup refuses a missing seed file" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        std.sys.Env.Test.set("OAUTH2_CONFORMANCE_MODE", "1")
+        std.sys.Env.Test.set("OAUTH2_CONFORMANCE_SEED", "/fixtures/seed.yaml")
+        let report = startup()
+        assert report.code != 0
+        assert report.code <= 125
+        assert report.out == ""
+        assert report.err == "startup refused: unusable seed\n"
+    }
 }

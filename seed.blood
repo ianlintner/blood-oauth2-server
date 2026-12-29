@@ -1,0 +1,759 @@
+namespace trial
+
+// Seed rules: schema checks for every recognised record, then admission of the
+// one supported client shape. Every refusal is the same value-free error.
+
+pub struct Selection { pub client_id: str, pub redirect_uri: str, pub owner: str }
+
+pub struct SeedClient { pub id: str, pub redirect_uri: str }
+
+pub struct SeedOwner { pub username: str, pub password: str, pub consent: Vec<str> }
+
+pub struct Seed {
+    pub clients: Vec<SeedClient>,
+    pub owners: Vec<SeedOwner>,
+    pub skipped_clients: u64,
+    pub disabled_sections: Vec<str>,
+    pub unknown_sections: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeedError { Unusable }
+
+priv struct Entry { name: str, value: yaml.NodeId }
+
+priv struct ClientRecord { id: str, supported: bool, redirect_uri: str }
+
+priv fn seed_limit() -> u64 { 262144 }
+
+// ---- YAML document access ----
+
+priv fn parse_document(bytes: [u8]) -> yaml.Doc fails { SeedError } {
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = false
+    options.validate_aliases = true
+    options.max_input_bytes = seed_limit()
+    options.max_depth = 32
+    options.max_nodes = 10000
+    try {
+        yaml.parse_bytes_with(bytes, options)?
+    } catch {
+        _ => fail .Unusable
+    }
+}
+
+priv fn children(doc: yaml.Doc, id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = Vec.new()
+    loop (cur: Option<yaml.NodeId> = doc.first_child(id)) {
+        let .Some(child) = cur else { break }
+        let after = doc.next_child(id, child)
+        out.push(child)
+        continue(after)
+    }
+    out
+}
+
+// Aliases are refused everywhere, including sections that are otherwise ignored.
+priv fn has_alias(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if doc.kind(id) is .Alias { return true }
+    let nodes = children(doc, id)
+    for node in nodes {
+        if has_alias(doc, node) { return true }
+    }
+    false
+}
+
+// Untagged, or explicitly tagged with exactly this core schema tag.
+priv fn tag_allows(doc: yaml.Doc, id: yaml.NodeId, core: str) -> bool {
+    let .Some(tag) = doc.tag(id) else { return true }
+    tag.len() == core.len() && has_prefix(tag, core)
+}
+
+priv fn scalar_text(doc: yaml.Doc, id: yaml.NodeId) -> str fails { SeedError } {
+    if !(doc.kind(id) is .Scalar) { fail .Unusable }
+    if !tag_allows(doc, id, "tag:yaml.org,2002:str") { fail .Unusable }
+    let .Some(text) = doc.as_str(id) else { fail .Unusable }
+    text
+}
+
+// A non-string scalar: untagged and plain, or explicitly tagged as `core`.
+priv fn require_scalar_of(doc: yaml.Doc, id: yaml.NodeId, core: str) fails { SeedError } {
+    if !(doc.kind(id) is .Scalar) { fail .Unusable }
+    if !tag_allows(doc, id, core) { fail .Unusable }
+    if (doc.tag(id) is .None) && !(doc.scalar_style(id) is .Plain) { fail .Unusable }
+}
+
+// Whether a plain scalar would resolve to something other than a string.
+// Numbers are also matched by shape, because they stay numbers at any size.
+priv fn is_typed(doc: yaml.Doc, id: yaml.NodeId, text: [u8]) -> bool {
+    doc.is_null(id) ||
+        (doc.as_bool(id) is .Some(_)) ||
+        (doc.as_f64(id) is .Some(_)) ||
+        is_number(text)
+}
+
+priv fn text_of(doc: yaml.Doc, id: yaml.NodeId) -> str fails { SeedError } {
+    let text = scalar_text(doc, id)?
+    if (doc.tag(id) is .None) && (doc.scalar_style(id) is .Plain) && is_typed(doc, id, text) {
+        fail .Unusable
+    }
+    text
+}
+
+priv fn nonempty(doc: yaml.Doc, id: yaml.NodeId) -> str fails { SeedError } {
+    let text = text_of(doc, id)?
+    if text.len() == 0 { fail .Unusable }
+    text
+}
+
+priv fn bool_of(doc: yaml.Doc, id: yaml.NodeId) -> bool fails { SeedError } {
+    require_scalar_of(doc, id, "tag:yaml.org,2002:bool")?
+    let .Some(flag) = doc.as_bool(id) else { fail .Unusable }
+    flag
+}
+
+priv fn value_of(entries: Vec<Entry>, name: str) -> Option<yaml.NodeId> {
+    for entry in entries {
+        if entry.name == name { return .Some(entry.value) }
+    }
+    .None
+}
+
+priv fn entries_of(doc: yaml.Doc, id: yaml.NodeId) -> Vec<Entry> fails { SeedError } {
+    if !(doc.kind(id) is .Map) { fail .Unusable }
+    if !tag_allows(doc, id, "tag:yaml.org,2002:map") { fail .Unusable }
+    let nodes = children(doc, id)
+    if nodes.len() != 2 * doc.pair_count(id) { fail .Unusable }
+    let out: Vec<Entry> = Vec.new()
+    for i in 0..doc.pair_count(id) {
+        let name = scalar_text(doc, nodes[2 * i])?
+        if value_of(out, name) is .Some(_) { fail .Unusable }
+        out.push(Entry { name, value: nodes[2 * i + 1] })
+    }
+    out
+}
+
+priv fn items_of(doc: yaml.Doc, id: yaml.NodeId) -> Vec<yaml.NodeId> fails { SeedError } {
+    if !(doc.kind(id) is .Seq) { fail .Unusable }
+    if !tag_allows(doc, id, "tag:yaml.org,2002:seq") { fail .Unusable }
+    children(doc, id)
+}
+
+priv fn text_list(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> fails { SeedError } {
+    let items = items_of(doc, id)?
+    let out: Vec<str> = Vec.new()
+    for item in items {
+        out.push(text_of(doc, item)?)
+    }
+    out
+}
+
+priv fn nonempty_list(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> fails { SeedError } {
+    let out = text_list(doc, id)?
+    for text in out {
+        if text.len() == 0 { fail .Unusable }
+    }
+    out
+}
+
+// ---- Text rules ----
+
+priv fn has_text(list: Vec<str>, want: str) -> bool {
+    for item in list {
+        if item == want { return true }
+    }
+    false
+}
+
+priv fn has_prefix(text: [u8], prefix: [u8]) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn has_part(text: [u8], part: [u8]) -> bool {
+    if text.len() < part.len() { return false }
+    for at in 0..=text.len() - part.len() {
+        if has_prefix(text[at..], part) { return true }
+    }
+    false
+}
+
+priv fn char_count(text: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text[i] < 128 || text[i] >= 192 { count = count + 1 }
+    }
+    count
+}
+
+// A digit in radix 8, 10 or 16.
+priv fn is_digit_in(b: u8, radix: u8) -> bool {
+    if radix == 16 && ((b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return true }
+    let top: u8 = if radix == 8 { 55 } else { 57 }
+    b >= 48 && b <= top
+}
+
+// Where the run of digits starting at `at` ends.
+priv fn digits_end(text: [u8], at: u64, radix: u8) -> u64 {
+    loop (i: u64 = at) {
+        if i >= text.len() || !is_digit_in(text[i], radix) { break i }
+        continue(i + 1)
+    }
+}
+
+// The YAML core schema integer and finite float shapes, with no range limit.
+priv fn is_number(text: [u8]) -> bool {
+    if text.len() > 2 && text[0] == 48 && (text[1] == 120 || text[1] == 111) {
+        let radix: u8 = if text[1] == 120 { 16 } else { 8 }
+        return digits_end(text, 2, radix) == text.len()
+    }
+    let start: u64 = if text.len() > 0 && (text[0] == 43 || text[0] == 45) { 1 } else { 0 }
+    let end = digits_end(text, start, 10)
+    let digits = end - start
+    if end < text.len() && text[end] == 46 {
+        let fraction_end = digits_end(text, end + 1, 10)
+        digits = digits + (fraction_end - end - 1)
+        end = fraction_end
+    }
+    if digits == 0 { return false }
+    if end < text.len() && (text[end] == 101 || text[end] == 69) {
+        let at = end + 1
+        if at < text.len() && (text[at] == 43 || text[at] == 45) { at = at + 1 }
+        let exponent_end = digits_end(text, at, 10)
+        if exponent_end == at { return false }
+        end = exponent_end
+    }
+    end == text.len()
+}
+
+// ---- Web URI rules (RFC 3986): syntax only, never normalised or resolved ----
+
+priv fn has_scheme(text: [u8], scheme: [u8]) -> bool {
+    if text.len() < scheme.len() { return false }
+    for i in 0..scheme.len() {
+        let b = text[i]
+        let lower: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lower != scheme[i] { return false }
+    }
+    true
+}
+
+// Length of a leading "http:" or "https:" in any case, or 0 for another scheme.
+priv fn web_scheme_end(text: [u8]) -> u64 {
+    if has_scheme(text, "https:") { return 6 }
+    if has_scheme(text, "http:") { return 5 }
+    0
+}
+
+// A byte that may appear somewhere in a URI. Spaces, controls, all non-ASCII
+// and " < > \ ^ ` { | } may only appear percent-encoded.
+priv fn is_uri_byte(b: u8) -> bool {
+    b > 32 && b < 127 && b != 34 && b != 60 && b != 62 && b != 92 && b != 94 &&
+        b != 96 && b != 123 && b != 124 && b != 125
+}
+
+priv fn has_bracket(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == 91 || text[i] == 93 { return true }
+    }
+    false
+}
+
+priv fn authority_end(text: [u8], start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= text.len() || text[i] == 47 || text[i] == 63 || text[i] == 35 { break i }
+        continue(i + 1)
+    }
+}
+
+// Nothing, or ":" followed only by digits.
+priv fn is_port_suffix(text: [u8]) -> bool {
+    if text.len() == 0 { return true }
+    text[0] == 58 && digits_end(text, 1, 10) == text.len()
+}
+
+// 0 to 255 with no leading zero.
+priv fn is_dec_octet(text: [u8]) -> bool {
+    if text.len() == 0 || text.len() > 3 || digits_end(text, 0, 10) != text.len() {
+        return false
+    }
+    if text.len() > 1 && text[0] == 48 { return false }
+    if text.len() < 3 { return true }
+    text[0] == 49 || (text[0] == 50 && (text[1] < 53 || (text[1] == 53 && text[2] <= 53)))
+}
+
+priv fn is_ipv4(text: [u8]) -> bool {
+    let octets: u64 = 0
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || text[i] == 46 {
+            if !is_dec_octet(text[start..i]) { return false }
+            octets = octets + 1
+            start = i + 1
+        }
+    }
+    octets == 4
+}
+
+// The 16-bit groups in a ":"-separated run, or `.None` if one is malformed.
+// Where allowed, a final IPv4 address counts as two groups.
+priv fn group_count(text: [u8], ipv4_tail: bool) -> Option<u64> {
+    if text.len() == 0 { return .Some(0) }
+    let count: u64 = 0
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || text[i] == 58 {
+            let group = text[start..i]
+            if ipv4_tail && i == text.len() && is_ipv4(group) {
+                count = count + 2
+            } else if group.len() >= 1 && group.len() <= 4 &&
+                digits_end(group, 0, 16) == group.len() {
+                count = count + 1
+            } else {
+                return .None
+            }
+            start = i + 1
+        }
+    }
+    .Some(count)
+}
+
+// Eight groups, or at most seven around a single "::".
+priv fn is_ipv6(text: [u8]) -> bool {
+    for at in 0..text.len() {
+        if has_prefix(text[at..], "::") {
+            let .Some(head) = group_count(text[..at], false) else { return false }
+            let .Some(tail) = group_count(text[at + 2..], true) else { return false }
+            return head + tail <= 7
+        }
+    }
+    let .Some(count) = group_count(text, true) else { return false }
+    count == 8
+}
+
+// IPvFuture: "v", hex digits, ".", then at least one more character.
+priv fn is_future_address(text: [u8]) -> bool {
+    if text.len() == 0 || (text[0] != 118 && text[0] != 86) { return false }
+    let dot = digits_end(text, 1, 16)
+    if dot == 1 || dot + 1 >= text.len() || text[dot] != 46 { return false }
+    for i in dot + 1..text.len() {
+        if text[i] == 37 || text[i] == 91 { return false }
+    }
+    true
+}
+
+// Optional userinfo, then a non-empty name or bracketed address, then a port.
+priv fn is_authority(text: [u8]) -> bool {
+    let host_at: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == 64 {
+            if host_at > 0 { return false }
+            host_at = i + 1
+        }
+    }
+    if host_at >= text.len() || has_bracket(text[..host_at]) { return false }
+    let host = text[host_at..]
+    if host[0] == 91 {
+        for i in 1..host.len() {
+            if host[i] == 93 {
+                let address = host[1..i]
+                return (is_ipv6(address) || is_future_address(address)) &&
+                    is_port_suffix(host[i + 1..])
+            }
+        }
+        return false
+    }
+    if has_bracket(host) { return false }
+    for i in 0..host.len() {
+        if host[i] == 58 { return i > 0 && is_port_suffix(host[i..]) }
+    }
+    true
+}
+
+// Path, query and fragment: no brackets, and "#" at most once.
+priv fn is_after_authority(text: [u8]) -> bool {
+    let marks: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == 35 { marks = marks + 1 }
+    }
+    marks <= 1 && !has_bracket(text)
+}
+
+// Every "%" introduces two hex digits.
+priv fn has_valid_escapes(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == 37 {
+            if i + 2 >= text.len() { return false }
+            if !is_digit_in(text[i + 1], 16) || !is_digit_in(text[i + 2], 16) { return false }
+        }
+    }
+    true
+}
+
+// What follows a web scheme: "//", a sound authority and a sound remainder.
+priv fn is_web_form(text: [u8], scheme_end: u64) -> bool {
+    if !has_prefix(text[scheme_end..], "//") { return false }
+    for i in 0..text.len() {
+        if !is_uri_byte(text[i]) { return false }
+    }
+    let start = scheme_end + 2
+    let end = authority_end(text, start)
+    is_authority(text[start..end]) && is_after_authority(text[end..]) &&
+        has_valid_escapes(text)
+}
+
+// Other schemes are only judged for support, so they are never malformed here.
+priv fn is_malformed_web(text: [u8]) -> bool {
+    let scheme_end = web_scheme_end(text)
+    scheme_end > 0 && !is_web_form(text, scheme_end)
+}
+
+// A well formed http or https URI with no fragment.
+priv fn is_web_uri(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == 35 { return false }
+    }
+    if has_prefix(text, "https://") { return is_web_form(text, 6) }
+    has_prefix(text, "http://") && is_web_form(text, 5)
+}
+
+priv fn is_https_redirect(text: [u8]) -> bool {
+    has_prefix(text, "https://") && is_web_uri(text)
+}
+
+// A web URI with a non-empty path.
+priv fn is_resource_uri(text: [u8]) -> bool {
+    if !is_web_uri(text) { return false }
+    let start: u64 = if has_prefix(text, "https://") { 8 } else { 7 }
+    for i in start..text.len() {
+        if text[i] == 63 { return false }
+        if text[i] == 47 {
+            return i > start && i + 1 < text.len() && text[i + 1] != 47 && text[i + 1] != 63
+        }
+    }
+    false
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 95 || b == 46 || b == 45
+}
+
+// `raw` is the bytes of `text`. Each other character becomes one underscore.
+priv fn safe_bytes(text: str, raw: [u8]) -> str {
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if is_name_byte(b) {
+            out.push(text[i..i + 1])
+        } else if b < 128 || b >= 192 {
+            out.push("_")
+        }
+    }
+    out
+}
+
+// A section name that cannot add or alter log lines.
+priv fn safe_name(name: str) -> str { safe_bytes(name, name) }
+
+// ---- Clients ----
+
+priv fn is_auth_method(value: str) -> bool {
+    value == "none" || value == "client_secret_basic" || value == "client_secret_post" ||
+        value == "private_key_jwt" || value == "tls_client_auth"
+}
+
+priv fn is_grant_type(value: str) -> bool {
+    value == "authorization_code" || value == "refresh_token" ||
+        value == "client_credentials" ||
+        value == "urn:ietf:params:oauth:grant-type:device_code" ||
+        value == "urn:ietf:params:oauth:grant-type:jwt-bearer" ||
+        value == "urn:ietf:params:oauth:grant-type:token-exchange"
+}
+
+priv fn is_signing_alg(value: str) -> bool {
+    value == "RS256" || value == "RS384" || value == "RS512" ||
+        value == "PS256" || value == "PS384" || value == "PS512" ||
+        value == "ES256" || value == "ES384" || value == "ES512" ||
+        value == "EdDSA"
+}
+
+// Private and symmetric JWK members.
+priv fn is_secret_member(name: str) -> bool {
+    name == "priv" || name == "d" || name == "p" || name == "q" || name == "dp" ||
+        name == "dq" || name == "qi" || name == "oth" || name == "k"
+}
+
+priv fn check_jwks(doc: yaml.Doc, id: yaml.NodeId) fails { SeedError } {
+    let entries = entries_of(doc, id)?
+    if entries.len() != 1 { fail .Unusable }
+    let .Some(list) = value_of(entries, "keys") else { fail .Unusable }
+    let keys = items_of(doc, list)?
+    if keys.len() == 0 { fail .Unusable }
+    for key in keys {
+        let parts = entries_of(doc, key)?
+        if !(value_of(parts, "kty") is .Some(_)) { fail .Unusable }
+        for part in parts {
+            if is_secret_member(part.name) { fail .Unusable }
+            if part.name == "kty" {
+                let key_type = nonempty(doc, part.value)?
+                if key_type == "oct" { fail .Unusable }
+            } else if part.name == "kid" || part.name == "alg" {
+                let _ = nonempty(doc, part.value)?
+            }
+        }
+    }
+}
+
+// Invalid records fail. Valid records with any other feature are unsupported.
+priv fn read_client(doc: yaml.Doc, id_node: yaml.NodeId) -> ClientRecord fails { SeedError } {
+    let entries = entries_of(doc, id_node)?
+    let id: str = ""
+    let auth_method: str = ""
+    let redirects: Vec<str> = Vec.new()
+    let is_public = false
+    let code_only = false
+    let has_secret = false
+    let has_jwks = false
+    let has_subject = false
+    let extra = false
+    for entry in entries {
+        if entry.name == "client_id" {
+            id = nonempty(doc, entry.value)?
+        } else if entry.name == "name" {
+            let _ = nonempty(doc, entry.value)?
+        } else if entry.name == "public" {
+            is_public = bool_of(doc, entry.value)?
+        } else if entry.name == "token_endpoint_auth_method" {
+            auth_method = text_of(doc, entry.value)?
+            if !is_auth_method(auth_method) { fail .Unusable }
+        } else if entry.name == "redirect_uris" {
+            redirects = nonempty_list(doc, entry.value)?
+            for uri in redirects {
+                if is_malformed_web(uri) { fail .Unusable }
+            }
+        } else if entry.name == "grant_types" {
+            let grants = text_list(doc, entry.value)?
+            for grant in grants {
+                if !is_grant_type(grant) { fail .Unusable }
+            }
+            code_only = grants.len() == 1 && grants[0] == "authorization_code"
+        } else {
+            extra = true
+            if entry.name == "client_secret" {
+                let _ = nonempty(doc, entry.value)?
+                has_secret = true
+            } else if entry.name == "jwks" {
+                check_jwks(doc, entry.value)?
+                has_jwks = true
+            } else if entry.name == "tls_client_auth_subject_dn" {
+                let _ = nonempty(doc, entry.value)?
+                has_subject = true
+            } else if entry.name == "introspection_signed_response_alg" ||
+                entry.name == "id_token_signed_response_alg" {
+                let alg = text_of(doc, entry.value)?
+                if !is_signing_alg(alg) { fail .Unusable }
+            } else if entry.name == "tls_client_certificate_bound_access_tokens" ||
+                entry.name == "backchannel_logout_session_required" ||
+                entry.name == "frontchannel_logout_session_required" {
+                let _ = bool_of(doc, entry.value)?
+            } else if entry.name == "backchannel_logout_uri" ||
+                entry.name == "frontchannel_logout_uri" {
+                let uri = text_of(doc, entry.value)?
+                if !is_web_uri(uri) { fail .Unusable }
+            } else if entry.name == "post_logout_redirect_uris" {
+                let uris = text_list(doc, entry.value)?
+                for uri in uris {
+                    if !is_web_uri(uri) { fail .Unusable }
+                }
+            } else if entry.name == "scopes" {
+                let _ = nonempty_list(doc, entry.value)?
+            }
+        }
+    }
+    if id.len() == 0 || redirects.len() == 0 { fail .Unusable }
+    if is_public && (has_secret || (auth_method != "" && auth_method != "none")) {
+        fail .Unusable
+    }
+    let secret_method = auth_method == "client_secret_basic" ||
+        auth_method == "client_secret_post"
+    if secret_method && !has_secret { fail .Unusable }
+    if auth_method == "private_key_jwt" && !has_jwks { fail .Unusable }
+    if auth_method == "tls_client_auth" && (!has_subject || has_secret) { fail .Unusable }
+    let supported = is_public && auth_method == "none" && code_only && !extra &&
+        redirects.len() == 1 && is_https_redirect(redirects[0])
+    let redirect_uri = redirects[0].clone()
+    ClientRecord { id, supported, redirect_uri }
+}
+
+// ---- Owners ----
+
+priv fn is_loaded(clients: Vec<SeedClient>, id: str) -> bool {
+    for client in clients {
+        if client.id == id { return true }
+    }
+    false
+}
+
+// Consent is the listed order, limited to loaded clients.
+priv fn read_owner(doc: yaml.Doc, id_node: yaml.NodeId, clients: Vec<SeedClient>) -> SeedOwner fails { SeedError } {
+    let entries = entries_of(doc, id_node)?
+    let username: str = ""
+    let password: str = ""
+    let consent: Vec<str> = Vec.new()
+    for entry in entries {
+        if entry.name == "username" {
+            username = nonempty(doc, entry.value)?
+        } else if entry.name == "password" {
+            password = nonempty(doc, entry.value)?
+        } else if entry.name == "email" {
+            let email = text_of(doc, entry.value)?
+            if char_count(email) < 3 { fail .Unusable }
+        } else if entry.name == "scopes" {
+            let _ = text_list(doc, entry.value)?
+        } else if entry.name == "acr_levels" {
+            let _ = nonempty_list(doc, entry.value)?
+        } else if entry.name == "auto_approve_clients" {
+            let listed = text_list(doc, entry.value)?
+            for id in listed {
+                if is_loaded(clients, id) { consent.push(id.clone()) }
+            }
+        } else {
+            fail .Unusable
+        }
+    }
+    if username.len() == 0 || password.len() == 0 { fail .Unusable }
+    SeedOwner { username, password, consent }
+}
+
+// ---- Optional sections: validated, never enabled ----
+
+priv fn check_mtls(doc: yaml.Doc, id: yaml.NodeId) fails { SeedError } {
+    let entries = entries_of(doc, id)?
+    if entries.len() != 1 { fail .Unusable }
+    let .Some(value) = value_of(entries, "client_ca") else { fail .Unusable }
+    let pem = text_of(doc, value)?
+    if !has_prefix(pem, "-----BEGIN CERTIFICATE-----") || has_part(pem, "PRIVATE KEY") {
+        fail .Unusable
+    }
+}
+
+priv fn check_resources(doc: yaml.Doc, id: yaml.NodeId) fails { SeedError } {
+    let items = items_of(doc, id)?
+    let seen: Vec<str> = Vec.new()
+    for item in items {
+        let entries = entries_of(doc, item)?
+        if entries.len() != 3 { fail .Unusable }
+        let .Some(resource) = value_of(entries, "resource") else { fail .Unusable }
+        let .Some(scopes) = value_of(entries, "scopes") else { fail .Unusable }
+        let .Some(allowed) = value_of(entries, "allowed_clients") else { fail .Unusable }
+        let uri = text_of(doc, resource)?
+        if !is_resource_uri(uri) || has_text(seen, uri) { fail .Unusable }
+        let _ = nonempty_list(doc, scopes)?
+        let _ = nonempty_list(doc, allowed)?
+        seen.push(uri)
+    }
+}
+
+// ---- Whole seed ----
+
+priv fn is_known_section(name: str) -> bool {
+    name == "seed_version" || name == "issuer" || name == "signingKeys" ||
+        name == "clients" || name == "users" || name == "mtls" ||
+        name == "protected_resources"
+}
+
+pub fn parse_seed(bytes: [u8]) -> Seed fails { SeedError } {
+    let doc = parse_document(bytes)?
+    if doc.doc_count() != 1 { fail .Unusable }
+    let .Some(root) = doc.root_id() else { fail .Unusable }
+    if has_alias(doc, root) { fail .Unusable }
+    let top = entries_of(doc, root)?
+
+    let unknown: Vec<str> = Vec.new()
+    for entry in top {
+        if !is_known_section(entry.name) { unknown.push(safe_name(entry.name)) }
+    }
+
+    if value_of(top, "seed_version") is .Some(version) {
+        require_scalar_of(doc, version, "tag:yaml.org,2002:int")?
+        if (doc.as_u64(version) ?? 0) != 1 { fail .Unusable }
+    }
+    let .Some(issuer_node) = value_of(top, "issuer") else { fail .Unusable }
+    let issuer = text_of(doc, issuer_node)?
+    if issuer != "http://localhost:8080" { fail .Unusable }
+    // An empty list requests no key. Anything else is refused.
+    if value_of(top, "signingKeys") is .Some(keys) {
+        let requested = items_of(doc, keys)?
+        if requested.len() != 0 { fail .Unusable }
+    }
+
+    let disabled: Vec<str> = Vec.new()
+    if value_of(top, "mtls") is .Some(section) {
+        check_mtls(doc, section)?
+        disabled.push("mtls")
+    }
+    if value_of(top, "protected_resources") is .Some(section) {
+        check_resources(doc, section)?
+        disabled.push("protected_resources")
+    }
+
+    let .Some(client_list) = value_of(top, "clients") else { fail .Unusable }
+    let client_nodes = items_of(doc, client_list)?
+    if client_nodes.len() == 0 { fail .Unusable }
+    let identities: Vec<str> = Vec.new()
+    let clients: Vec<SeedClient> = Vec.new()
+    let skipped: u64 = 0
+    for node in client_nodes {
+        let client = read_client(doc, node)?
+        if has_text(identities, client.id) { fail .Unusable }
+        identities.push(client.id.clone())
+        if client.supported {
+            clients.push(SeedClient {
+                id: client.id.clone(),
+                redirect_uri: client.redirect_uri.clone(),
+            })
+        } else {
+            skipped = skipped + 1
+        }
+    }
+
+    let .Some(user_list) = value_of(top, "users") else { fail .Unusable }
+    let user_nodes = items_of(doc, user_list)?
+    if user_nodes.len() == 0 { fail .Unusable }
+    let names: Vec<str> = Vec.new()
+    let owners: Vec<SeedOwner> = Vec.new()
+    for node in user_nodes {
+        let owner = read_owner(doc, node, clients)?
+        if has_text(names, owner.username) { fail .Unusable }
+        names.push(owner.username.clone())
+        owners.push(owner)
+    }
+
+    Seed {
+        clients,
+        owners,
+        skipped_clients: skipped,
+        disabled_sections: disabled,
+        unknown_sections: unknown,
+    }
+}
+
+/// The selected client with its exact callback, and the selected owner's own
+/// consent to that client.
+pub fn seed_usable(seed: Seed, want: Selection) -> bool {
+    let registered = false
+    for client in seed.clients {
+        if client.id == want.client_id && client.redirect_uri == want.redirect_uri {
+            registered = true
+        }
+    }
+    if !registered { return false }
+    for owner in seed.owners {
+        if owner.username == want.owner { return has_text(owner.consent, want.client_id) }
+    }
+    false
+}
