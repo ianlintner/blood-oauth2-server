@@ -98,6 +98,37 @@ priv fn resource_top(uri: str) -> str {
     with_top("protected_resources: [{resource: '$uri', scopes: [], allowed_clients: [app-two]}]")
 }
 
+// Double-quoted YAML, so that a case can spell any character as an escape.
+priv fn quoted_resource_top(uri: str) -> str {
+    with_top("protected_resources: [{resource: \"$uri\", scopes: [], allowed_clients: [app-two]}]")
+}
+
+// True when the extra registration is refused outright or skipped whole.
+priv fn never_loaded(text: str) -> bool {
+    try {
+        let seed = parse_seed(text)?
+        seed.clients.len() == 1 && seed.skipped_clients == 1
+    } catch {
+        SeedError.Unusable => true
+    }
+}
+
+// A valid document of exactly `size` bytes, padded with one trailing comment.
+priv fn sized_doc(size: u64) -> str {
+    let valid = with_top("")
+    let out: str = "$valid\n#"
+    loop (have: u64 = out.len()) {
+        if have >= size { break }
+        if size - have >= 64 {
+            out.push("................................................................")
+            continue(have + 64)
+        }
+        out.push(".")
+        continue(have + 1)
+    }
+    out
+}
+
 test "seed keeps admitted callbacks, owners and the consent intersection" {
     let one = public_client("app-one", "https://one.example/cb")
     let scoped = "{client_id: app-scoped, public: true, token_endpoint_auth_method: none, redirect_uris: ['https://scoped.example/cb'], grant_types: [authorization_code], scopes: [read]}"
@@ -320,12 +351,19 @@ test "seed validates every owner record" {
         "{$ok, scopes: read}",
         "{$ok, extra_field: true}",
         "{username: bob, password: synthetic}",
+        "{$ok, email: ''}",
+        "{$ok, email: ab}",
+        "{$ok, email: \"\\u00E9\\u00E9\"}",
+        "{$ok, scopes: [7]}",
+        "{$ok, acr_levels: ['']}",
     ]
     let index: u64 = 0
     for extra in cases {
         std.test.assert_eq("user case $index", seed_refused(with_user(extra)), true)
         index = index + 1
     }
+    let shortest = "{$ok, email: abc}"
+    assert seed_admits(with_user(shortest), 1, 0)
     let app = two_client()
     assert seed_refused(seed_doc(app, ""))
     assert seed_refused("{issuer: 'http://localhost:8080', clients: [$app]}")
@@ -638,4 +676,219 @@ test "seed refuses inappropriate and unsupported tags" {
         std.test.assert_eq("collection case $index", seed_refused(text), true)
         index = index + 1
     }
+}
+
+// ---- Bracketed addresses ----
+
+test "seed refuses invalid bracketed addresses in every web field" {
+    let https = "redirect_uris: ['https://extra.example/cb']"
+    let index: u64 = 0
+    for host in [
+        "[:]",
+        "[:::]",
+        "[:1]",
+        "[1:2]",
+        "[1::2::3]",
+        "[12345::]",
+        "[1:2:3:4:5:6:7:8:9]",
+        "[::192.0.2.256]",
+        "[192.0.2.1::]",
+    ] {
+        let records = [
+            with_client(public_client("app-extra", "https://$host/cb")),
+            with_client(code_record("redirect_uris: ['http://$host/cb']")),
+            with_client(code_record("$https, post_logout_redirect_uris: ['https://$host/bye']")),
+            with_client(code_record("$https, backchannel_logout_uri: 'http://$host/out'")),
+            resource_top("https://$host/api"),
+        ]
+        for text in records {
+            std.test.assert_eq("address case $index", seed_refused(text), true)
+            index = index + 1
+        }
+    }
+}
+
+test "seed keeps well formed bracketed addresses" {
+    let index: u64 = 0
+    for host in [
+        "[::]",
+        "[1::]",
+        "[1:2:3:4:5:6:7:8]",
+        "[1:2:3:4:5:6:7::]",
+        "[::ffff:192.0.2.1]",
+        "[1:2:3:4:5:6:192.0.2.1]",
+        "[2001:DB8::a]:8443",
+    ] {
+        let record = public_client("app-extra", "https://$host/cb")
+        std.test.assert_eq("redirect case $index", seed_admits(with_client(record), 2, 0), true)
+        std.test.assert_eq("resource case $index", seed_admits(resource_top("https://$host/api"), 1, 0), true)
+        index = index + 1
+    }
+}
+
+// ---- URI characters ----
+
+test "seed refuses characters that no URI may contain" {
+    let https = "redirect_uris: ['https://extra.example/cb']"
+    let index: u64 = 0
+    for mark in [
+        "\\u0020",
+        "\\u0009",
+        "\\u0022",
+        "\\u003C",
+        "\\u003E",
+        "\\u005C",
+        "\\u005E",
+        "\\u0060",
+        "\\u007B",
+        "\\u007C",
+        "\\u007D",
+        "\\u007F",
+        "\\u0085",
+        "\\u00A0",
+        "\\u00E9",
+        "\\u2003",
+        "\\u2028",
+        "\\u3000",
+        "\\uFEFF",
+    ] {
+        let records = [
+            quoted_resource_top("https://api.example/a$mark/b"),
+            quoted_resource_top("https://api$mark/b"),
+            with_client(code_record("$https, post_logout_redirect_uris: [\"https://rp.example/a$mark/b\"]")),
+            with_client(code_record("$https, backchannel_logout_uri: \"https://rp.example/a?x=$mark\"")),
+        ]
+        for text in records {
+            std.test.assert_eq("character case $index", seed_refused(text), true)
+            index = index + 1
+        }
+        let redirect = code_record("redirect_uris: [\"https://extra.example/a$mark/b\"]")
+        std.test.assert_eq("redirect case $index", never_loaded(with_client(redirect)), true)
+    }
+}
+
+test "seed keeps legal URI characters and escaped components" {
+    let index: u64 = 0
+    for uri in [
+        "https://api.example/a-._~!\\u0024&'()*+,;=:/b?q=1&r=/?",
+        "https://api%2Dtest.example/p%20q%C2%A0?r=%23%5B%5D%7C",
+        "https://api.example/\\u0061b",
+    ] {
+        std.test.assert_eq("resource case $index", seed_admits(quoted_resource_top(uri), 1, 0), true)
+        let record = code_record("redirect_uris: [\"$uri\"]")
+        std.test.assert_eq("redirect case $index", seed_admits(with_client(record), 2, 0), true)
+        index = index + 1
+    }
+}
+
+test "seed applies no web rules to native redirects" {
+    let index: u64 = 0
+    for uri in [
+        "com.example.app:/a\\u007Cb",
+        "com.example.app:/caf\\u00E9",
+        "com.example.app://[:]/cb",
+    ] {
+        let record = code_record("redirect_uris: [\"$uri\"]")
+        std.test.assert_eq("native case $index", seed_admits(with_client(record), 1, 1), true)
+        index = index + 1
+    }
+}
+
+// ---- Size limit ----
+
+test "seed accepts a document at the size limit and refuses one byte more" {
+    let at_limit = sized_doc(262144)
+    assert at_limit.len() == 262144
+    assert seed_admits(at_limit, 1, 0)
+    let over = sized_doc(262145)
+    assert over.len() == 262145
+    assert seed_refused(over)
+}
+
+// ---- Typed records ----
+
+test "seed refuses mistyped protected resource records" {
+    let ok = "resource: 'https://api.example/test'"
+    let lists = "scopes: [], allowed_clients: [app-two]"
+    let index: u64 = 0
+    for section in [
+        "synthetic",
+        "[synthetic]",
+        "[{$ok, scopes: []}]",
+        "[{$ok, $lists, extra_field: true}]",
+        "[{extra_field: [], $lists}]",
+        "[{$ok, extra_field: [], allowed_clients: []}]",
+        "[{$ok, scopes: [], extra_field: []}]",
+        "[{resource: 7, $lists}]",
+        "[{resource: 'https://api.example/test#part', $lists}]",
+        "[{resource: 'https://api.example', $lists}]",
+        "[{resource: 'https://api.example/', $lists}]",
+        "[{resource: 'https://api.example/a[1]', $lists}]",
+        "[{resource: 'https://api.example/api?x=[1]', $lists}]",
+        "[{resource: 'urn:test:api', $lists}]",
+        "[{$ok, scopes: read, allowed_clients: []}]",
+        "[{$ok, scopes: [''], allowed_clients: []}]",
+        "[{$ok, scopes: [], allowed_clients: app-two}]",
+        "[{$ok, scopes: [], allowed_clients: [7]}]",
+        "[{$ok, $lists}, {$ok, scopes: [read], allowed_clients: []}]",
+    ] {
+        let text = with_top("protected_resources: $section")
+        std.test.assert_eq("section case $index", seed_refused(text), true)
+        index = index + 1
+    }
+    let two = with_top("protected_resources: [{$ok, $lists}, {resource: 'https://api.example/other', $lists}]")
+    assert seed_admits(two, 1, 0)
+}
+
+test "seed refuses mistyped jwk sets" {
+    let index: u64 = 0
+    for set in [
+        "synthetic",
+        "{}",
+        "{keys: [{kty: EC}], extra_field: true}",
+        "{extra_field: [{kty: EC}]}",
+        "{keys: synthetic}",
+        "{keys: []}",
+        "{keys: [synthetic]}",
+        "{keys: [{crv: P-256}]}",
+        "{keys: [{kty: ''}]}",
+        "{keys: [{kty: 7}]}",
+        "{keys: [{kty: EC, kid: ''}]}",
+        "{keys: [{kty: EC, alg: 7}]}",
+    ] {
+        let record = code_record("redirect_uris: ['https://extra.example/cb'], jwks: $set")
+        std.test.assert_eq("set case $index", seed_refused(with_client(record)), true)
+        index = index + 1
+    }
+}
+
+test "seed refuses mistyped client fields" {
+    let https = "redirect_uris: ['https://extra.example/cb']"
+    let base = "client_id: app-extra, $https"
+    let index: u64 = 0
+    for record in [
+        "{$base, token_endpoint_auth_method: synthetic}",
+        "{$base, token_endpoint_auth_method: client_secret_basic}",
+        "{$base, token_endpoint_auth_method: private_key_jwt}",
+        "{$base, token_endpoint_auth_method: tls_client_auth}",
+        "{$base, public: true, token_endpoint_auth_method: private_key_jwt, jwks: {keys: [{kty: EC}]}}",
+        "{$base, tls_client_auth_subject_dn: ''}",
+        "{client_id: app-extra, redirect_uris: ['']}",
+        "{$base, grant_types: [7]}",
+        "{$base, introspection_signed_response_alg: HS256}",
+        "{$base, id_token_signed_response_alg: none}",
+        "{$base, tls_client_certificate_bound_access_tokens: 'true'}",
+        "{$base, backchannel_logout_session_required: 1}",
+        "{$base, frontchannel_logout_session_required: synthetic}",
+        "{$base, backchannel_logout_uri: 7}",
+        "{$base, post_logout_redirect_uris: 'https://rp.example'}",
+        "{$base, post_logout_redirect_uris: ['https://rp.example/#part']}",
+        "{$base, scopes: read}",
+        "{$base, scopes: ['']}",
+    ] {
+        std.test.assert_eq("field case $index", seed_refused(with_client(record)), true)
+        index = index + 1
+    }
+    let typed = "{$base, introspection_signed_response_alg: ES256, id_token_signed_response_alg: EdDSA, tls_client_certificate_bound_access_tokens: false, backchannel_logout_session_required: true, frontchannel_logout_session_required: false}"
+    assert seed_admits(with_client(typed), 1, 1)
 }

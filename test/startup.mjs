@@ -361,6 +361,34 @@ function syntheticCases(work) {
       c.public = false;
       c.token_endpoint_auth_method = 'client_secret_post';
     },
+    'redirect empty': (c) => { c.redirect_uris = ['']; },
+    'grant number': (c) => { c.grant_types = [7]; },
+    'unknown auth method': (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'test-only';
+    },
+    'jwt method without jwks': (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'private_key_jwt';
+    },
+    'tls method without subject': (c) => {
+      c.public = false;
+      c.token_endpoint_auth_method = 'tls_client_auth';
+    },
+    'public with another method': (c) => {
+      c.token_endpoint_auth_method = 'private_key_jwt';
+      c.jwks = { keys: [{ kty: 'EC' }] };
+    },
+    'empty subject': (c) => { c.tls_client_auth_subject_dn = ''; },
+    'unsupported signing algorithm': (c) => {
+      c.id_token_signed_response_alg = 'HS256';
+    },
+    'boolean feature string': (c) => {
+      c.backchannel_logout_session_required = 'true';
+    },
+    'logout list string': (c) => { c.post_logout_redirect_uris = REDIRECT; },
+    'logout fragment': (c) => { c.post_logout_redirect_uris = [`${REDIRECT}#part`]; },
+    'scope empty': (c) => { c.scopes = ['']; },
   };
   for (const [label, change] of Object.entries(badClients)) {
     refuse(`invalid client ${label}`, doc((s) => {
@@ -392,6 +420,9 @@ function syntheticCases(work) {
     'consent number item': (u) => { u.auto_approve_clients = [7]; },
     'scopes string': (u) => { u.scopes = 'read'; },
     'unknown field': (u) => { u.extra_field = true; },
+    'email too short': (u) => { u.email = 'ab'; },
+    'scope number item': (u) => { u.scopes = [7]; },
+    'acr empty item': (u) => { u.acr_levels = ['']; },
   };
   for (const [label, change] of Object.entries(badUsers)) {
     refuse(`invalid user ${label}`, doc((s) => {
@@ -636,6 +667,111 @@ function syntheticCases(work) {
   refuse('sequence tag on client record', flow({ clientTag: '!!seq' }));
   refuse('local tag on user record', flow({ userTag: '!local' }));
   refuse('duplicate string-tagged issuer', `${BLOCK}!!str issuer: ${ISSUER}\n`);
+
+  // Bracketed addresses.
+  [
+    '[:]', '[:::]', '[:1]', '[1:2]', '[1::2::3]', '[12345::]',
+    '[1:2:3:4:5:6:7:8:9]', '[::192.0.2.256]', '[192.0.2.1::]',
+  ].forEach((host, index) => {
+    refuse(`bracket redirect ${index}`,
+      extraWith({ redirect_uris: [`https://${host}/cb`] }));
+    refuse(`bracket logout ${index}`,
+      extraWith({ backchannel_logout_uri: `http://${host}/out` }));
+    refuse(`bracket resource ${index}`, resourceDoc([`https://${host}/api`]));
+  });
+  const goodHosts = [
+    '[::]', '[1::]', '[1:2:3:4:5:6:7:8]', '[1:2:3:4:5:6:7::]',
+    '[::ffff:192.0.2.1]', '[1:2:3:4:5:6:192.0.2.1]', '[2001:DB8::a]:8443',
+  ];
+  accept('bracketed redirect addresses',
+    extraClients(goodHosts.map((host) => `https://${host}/cb`)));
+  accept('bracketed resource addresses',
+    resourceDoc(goodHosts.map((host) => `https://${host}/api`)),
+    disabled('protected_resources'));
+
+  // URI characters. Non-ASCII is written as escapes, so the document stays ASCII.
+  const ascii = (text) => text.replace(/[\u007f-\uffff]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  [
+    '"', '<', '>', '\\', '^', '`', '{', '|', '}',
+    '\u0085', '\u00a0', '\u00e9', '\u2003', '\u2028', '\u3000', '\ufeff',
+  ].forEach((mark, index) => {
+    refuse(`character resource ${index}`,
+      ascii(resourceDoc([`https://api.example/a${mark}b`])));
+    refuse(`character logout ${index}`,
+      ascii(extraWith({ post_logout_redirect_uris: [`https://rp.example/a${mark}b`] })));
+  });
+  [
+    'https://api.example/a b',
+    'https://api.example/a\tb',
+    'https://api.example/a[1]',
+    'https://api.example/api?x=[1]',
+    'https://api.example/api#part',
+    'https://api.example',
+    'https://api.example/',
+    'urn:test:api',
+  ].forEach((uri, index) => {
+    refuse(`resource identifier rule ${index}`, resourceDoc([uri]));
+  });
+  const legal = [
+    'https://api.example/a-._~!$&\'()*+,;=:/b?q=1&r=/?',
+    'https://api%2Dtest.example/p%20q%C2%A0?r=%23%5B%5D%7C',
+  ];
+  accept('legal redirect characters', extraClients(legal));
+  accept('legal resource characters',
+    resourceDoc(legal), disabled('protected_resources'));
+  accept('native redirects without web rules', ascii(extraClients([
+    'com.example.app:/a|b',
+    'com.example.app:/caf\u00e9',
+    'com.example.app://[:]/cb',
+  ])), skipped(3));
+
+  // A seed of exactly the size limit is read; one byte more is refused.
+  const sized = (size) => {
+    const head = `${BLOCK}#`;
+    precondition(Buffer.byteLength(head) === head.length && head.length < size,
+      'size-template');
+    return head + '.'.repeat(size - head.length);
+  };
+  accept('seed at the size limit', sized(262144));
+  refuse('seed one byte over the size limit', sized(262145));
+
+  // Mistyped protected resource records and jwk sets.
+  const [resource] = resources;
+  for (const [label, value] of Object.entries({
+    'not a list': 'test-only',
+    'record not a mapping': ['test-only'],
+    'field missing': [{ resource: resource.resource, scopes: [] }],
+    'field added': [{ ...resource, extra_field: true }],
+    'field renamed': [{ resource: resource.resource, scopes: [], extra_field: [] }],
+    'identifier number': [{ ...resource, resource: 7 }],
+    'identifier repeated': [resource, { ...resource, scopes: ['read'] }],
+    'scopes string': [{ ...resource, scopes: 'read' }],
+    'client number': [{ ...resource, allowed_clients: [7] }],
+  })) {
+    refuse(`resource record ${label}`, doc((s) => { s.protected_resources = value; }));
+  }
+  for (const [label, jwks] of Object.entries({
+    'not a mapping': 'test-only',
+    'keys absent': {},
+    'member added': { keys: [{ kty: 'EC' }], extra_field: true },
+    'keys not a list': { keys: {} },
+    'keys empty': { keys: [] },
+    'key not a mapping': { keys: ['test-only'] },
+    'type absent': { keys: [{ crv: 'P-256' }] },
+    'type number': { keys: [{ kty: 7 }] },
+    'identifier empty': { keys: [{ kty: 'EC', kid: '' }] },
+    'algorithm number': { keys: [{ kty: 'EC', alg: 7 }] },
+  })) {
+    refuse(`jwk set ${label}`, extraWith({ jwks }));
+  }
+  accept('typed optional client fields', extraWith({
+    introspection_signed_response_alg: 'ES256',
+    id_token_signed_response_alg: 'EdDSA',
+    tls_client_certificate_bound_access_tokens: false,
+    backchannel_logout_session_required: true,
+    frontchannel_logout_session_required: false,
+  }), skipped(1));
 
   return cases;
 }

@@ -33,13 +33,25 @@ The seed must have the issuer `http://localhost:8080` and usable client and owne
 
 Messages never contain seed values. Warnings give a count of skipped clients, the names of disabled optional sections and sanitized names of unknown top-level sections.
 
+## How URIs are checked
+
+The program checks the syntax of `http` and `https` URIs in redirect, logout and protected resource fields, following [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986). A malformed one makes the whole seed unusable, even on a client that would be skipped.
+
+- Only URI characters are allowed. Spaces, controls, non-ASCII characters and ``" < > \ ^ ` { | }`` must be percent-encoded. Each `%` needs two hex digits.
+- The URI needs `//` and a host. It may have userinfo with a single `@` and a numeric port.
+- Brackets may only enclose a host that is a well formed IPv6 or `IPvFuture` address.
+- Logout and resource URIs start with lowercase `http://` or `https://` and have no fragment. A resource URI also needs a non-empty path.
+- A redirect URI with a fragment does not abort startup on that account. Its client is skipped.
+
+This is not a complete URI validator. It does not check host names against DNS rules or port numbers against a range, and it does not decode percent-encoded bytes. IPv6 zone identifiers are refused. Redirect URIs with any other scheme, such as native application schemes, are not checked and their clients are skipped. Nothing is resolved, normalized or contacted.
+
 ## Run the checks
 
 You need:
 
 - Linux on x86-64 that can run the pinned Blood release (the workflow uses Ubuntu 24.04)
 - A local Docker Engine that your non-root user can reach over a Unix socket
-- `bash`, `make`, `git`, `curl`, `jq`, `python3`, GNU `tar`, GNU coreutils, GNU findutils, GNU diffutils and `sed`
+- `bash`, `make`, `git`, `curl`, `jq`, `python3`, GNU `tar`, `gzip`, GNU coreutils, GNU findutils, GNU diffutils and `sed`
 
 The scripts use the socket named by `DOCKER_HOST`, or `unix:///var/run/docker.sock` when it is unset. If your daemon listens elsewhere, set `DOCKER_HOST=unix:///path/to/docker.sock`. Named Docker contexts and TCP or SSH endpoints are not supported. A context selected with `docker context use` is ignored.
 
