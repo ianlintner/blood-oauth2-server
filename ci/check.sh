@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Verifies the acquired inputs, then runs the checks without external networking.
-# Usage: TRIAL_INPUTS=/absolute/dir bash ci/check.sh [seed|verify-tools|verify]
+# Usage: TRIAL_INPUTS=/absolute/dir bash ci/check.sh [seed|domain|verify-tools|verify]
 # "seed" runs every check except the runner controls.
+# "domain" runs the isolation check and the native job, which holds all native tests.
+# "verify-tools" and "verify" only verify inputs, as steps of acquisition.
 # "bash ci/check.sh selftest" runs only the offline regressions.
 set -euo pipefail
 export LC_ALL=C
@@ -9,7 +11,7 @@ unset TAR_OPTIONS
 
 # Changing package.blood, package.lock or the locked package requires a
 # reviewed change of these digests.
-readonly MANIFEST_SHA256=d31ae99853b193686622a7deb7b364e090615d6cb9c4c810f89bfff9c2557991
+readonly MANIFEST_SHA256=aeeab53789a8935dbbbc9a5e6b573a679e54e7c88e6ef72b5e0807c2c416beb6
 readonly LOCK_SHA256=495d1d3a1ff5185a73e61e22c7834621eaacb6d7b037cd0d61bb3b30a264d61d
 # Tree digest of package-store/, computed as digestMethod in inputs.json says.
 readonly STORE_SHA256=d1a2cae2befd7cc6296ed7bc9cc81c1c93ee130ec17a5ea90502d3e0fad01d22
@@ -26,6 +28,105 @@ tree_digest() { # parent directory, then tar arguments that name the tree
   shift
   tar -C "$parent" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     --mode=go=rX,u=rwX -cf - "$@" | digest
+}
+
+# The input directory holds exactly the listed entries. The header package may be
+# absent only while acquisition has not added it yet; if present it must match.
+# Every check here fails explicitly, so it also holds where errexit is off.
+verify_inputs() { # input directory, header package digest, headers pending (0 or 1)
+  local names='blood contract inputs.json node openssl-headers.deb package-store package-store.path pnpm '
+  local header=$1/openssl-headers.deb
+  if [[ $3 == 1 && ! -e $header && ! -L $header ]]; then
+    names=${names/openssl-headers.deb /}
+  fi
+  expect 'input listing' \
+    "$(find "$1" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" "$names"
+  [[ $names == *openssl-headers.deb* ]] || return 0
+  [[ -f $header && ! -L $header ]] || die 'OpenSSL header package is not a file'
+  expect 'OpenSSL header package' "$(file_digest "$header")" "$2"
+}
+
+# Offline regression for the header input gate, on synthetic entries.
+selftest_inputs() (
+  box=$(mktemp -d)
+  trap 'rm -rf -- "$box"' EXIT
+  mkdir "$box/blood" "$box/contract" "$box/node" "$box/package-store" "$box/pnpm"
+  : >"$box/inputs.json"
+  : >"$box/package-store.path"
+  printf 'synthetic\n' >"$box/openssl-headers.deb"
+  sum=$(file_digest "$box/openssl-headers.deb")
+
+  refused() { # reason, headers pending
+    local output
+    output=$(verify_inputs "$box" "$sum" "$2" 2>&1) && die "self-test: accepted inputs: $1"
+    [[ $output == "check: $1" ]] || die "self-test: expected '$1', got '$output'"
+  }
+
+  verify_inputs "$box" "$sum" 0
+  verify_inputs "$box" "$sum" 1
+  : >"$box/extra"
+  refused 'input listing drift' 0
+  refused 'input listing drift' 1
+  rm -- "$box/extra"
+  printf 'changed\n' >"$box/openssl-headers.deb"
+  refused 'OpenSSL header package drift' 0
+  refused 'OpenSSL header package drift' 1
+  rm -- "$box/openssl-headers.deb"
+  refused 'input listing drift' 0
+  verify_inputs "$box" "$sum" 1
+  ln -s inputs.json "$box/openssl-headers.deb"
+  refused 'OpenSSL header package is not a file' 0
+  refused 'OpenSSL header package is not a file' 1
+  printf 'self-test: header input gate pass\n'
+)
+
+# Writes only the OpenSSL headers of a Debian package whose digest the caller has
+# verified. No maintainer script or other member is written or run.
+extract_headers() { # package, existing empty destination
+  python3 -I - "$1" "$2" <<'PY'
+import io, os, sys, tarfile
+
+
+def demand(ok, reason):
+    if not ok:
+        sys.exit("check: header package " + reason)
+
+
+with open(sys.argv[1], "rb") as handle:
+    data = handle.read()
+demand(data[:8] == b"!<arch>\n", "is not an ar archive")
+at, payloads = 8, []
+while at < len(data):
+    header = data[at:at + 60]
+    demand(len(header) == 60 and header[58:] == b"`\n", "has a damaged member")
+    name = header[:16].decode("ascii").strip().rstrip("/")
+    size = int(header[48:58])
+    body = data[at + 60:at + 60 + size]
+    demand(len(body) == size, "is truncated")
+    if name.startswith("data.tar"):
+        payloads.append(body)
+    at += 60 + size + (size & 1)
+demand(len(payloads) == 1, "needs exactly one data archive")
+
+prefixes = ("usr/include/openssl/", "usr/include/x86_64-linux-gnu/openssl/")
+found = {prefix: 0 for prefix in prefixes}
+with tarfile.open(fileobj=io.BytesIO(payloads[0]), mode="r:*") as archive:
+    for member in archive:
+        name = member.name[2:] if member.name.startswith("./") else member.name
+        prefix = next((item for item in prefixes if name.startswith(item)), None)
+        if prefix is None or member.isdir():
+            continue
+        leaf = name[len(prefix):]
+        demand(member.isfile() and "/" not in leaf and leaf.endswith(".h"),
+               "has an unexpected header entry")
+        target = os.path.join(sys.argv[2], name[len("usr/include/"):])
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "xb") as out:
+            out.write(archive.extractfile(member).read())
+        os.chmod(target, 0o644)
+        found[prefix] += 1
+demand(all(found.values()), "lacks headers")
+PY
 }
 
 # Verifies a checkout as plain data: no Git command reads its metadata or
@@ -216,9 +317,7 @@ verify_image() {
 # Everything except the fetched dependencies, which verify_store and
 # verify_dependencies cover.
 verify_tools() {
-  expect 'input listing' \
-    "$(find "$root" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" \
-    'blood contract inputs.json node package-store package-store.path pnpm '
+  verify_inputs "$root" "$(pin .language.headersDigest)" "$headers_pending"
   expect 'pin map' "$(file_digest "$root/inputs.json")" "$(file_digest "$repo/ci/inputs.json")"
   expect 'package.blood' "$(file_digest "$repo/package.blood")" "$MANIFEST_SHA256"
   expect 'package.lock' "$(file_digest "$repo/package.lock")" "$LOCK_SHA256"
@@ -257,9 +356,16 @@ verify_dependencies() { # contract directory
 mode=${1:-run}
 (($# <= 1)) || die 'too many arguments'
 case $mode in
-  run | seed | verify | verify-tools | selftest) ;;
+  run | seed | domain | verify | verify-tools | selftest) ;;
   *) die 'unknown mode' ;;
 esac
+
+# Only the two verification modes that acquisition uses may run before the header
+# package is added, and only when "make acquire" says so.
+headers_pending=0
+if [[ ($mode == verify || $mode == verify-tools) && ${TRIAL_HEADERS_PENDING:-} == 1 ]]; then
+  headers_pending=1
+fi
 
 [[ $(id -u) != 0 ]] || die 'run as a non-root user'
 
@@ -269,8 +375,9 @@ export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
 [[ $DOCKER_HOST == unix:///* ]] || die 'DOCKER_HOST must name a local Unix socket'
 unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 
-if [[ $mode == run || $mode == seed || $mode == selftest ]]; then
+if [[ $mode == run || $mode == seed || $mode == domain || $mode == selftest ]]; then
   selftest_contract
+  selftest_inputs
   bash "$repo/ci/acquire.sh" selftest
 fi
 if [[ $mode == selftest ]]; then
@@ -290,10 +397,13 @@ read_store_path
 verify_dependencies "$root/contract"
 if [[ $mode == verify ]]; then exit 0; fi
 
-# Every Blood file at the root must be listed below, so none is silently left out.
+# Every Blood and C file at the root must be listed below, so none is silently left out.
 expect 'Blood source set' \
   "$(find "$repo" -maxdepth 1 -name '*.blood' -printf '%f\n' | sort | tr '\n' ' ')" \
-  'config.blood config_tests.blood main.blood main_tests.blood package.blood seed.blood seed_tests.blood '
+  'clock.blood clock_tests.blood config.blood config_tests.blood grant.blood grant_tests.blood main.blood main_tests.blood package.blood provider.blood provider_tests.blood seed.blood seed_tests.blood store.blood store_tests.blood '
+expect 'C source set' \
+  "$(find "$repo" -maxdepth 1 -name '*.[ch]' -printf '%f\n' | sort | tr '\n' ' ')" \
+  'provider.c '
 
 stage=$(mktemp -d)
 run=check-${stage##*.}
@@ -307,13 +417,15 @@ trap 'exit 143' TERM
 
 # An empty client configuration keeps host proxy settings out of containers.
 mkdir "$stage/docker" "$stage/src" "$stage/src/ci" "$stage/src/docs" "$stage/src/test" \
-  "$stage/fixture" "$stage/contract"
+  "$stage/fixture" "$stage/contract" "$stage/headers"
 export DOCKER_CONFIG=$stage/docker
 
 sources=(
   package.blood package.lock
-  main.blood config.blood seed.blood
-  main_tests.blood config_tests.blood seed_tests.blood
+  main.blood config.blood seed.blood clock.blood grant.blood store.blood provider.blood
+  main_tests.blood config_tests.blood seed_tests.blood clock_tests.blood grant_tests.blood
+  store_tests.blood provider_tests.blood
+  provider.c
   ci/inputs.json ci/isolated.sh docs/pkce-subset.json
   test/schema.mjs test/report.mjs test/report.test.mjs test/runner-control.mjs
   test/startup.mjs
@@ -324,6 +436,12 @@ done
 cp -- "$repo/test/runner-control.mjs" "$stage/fixture/runner-control.mjs"
 cp -a -- "$root/package-store" "$stage/package-store"
 
+# Headers come from a private copy of the package, verified before extraction.
+cp -- "$root/openssl-headers.deb" "$stage/openssl-headers.deb"
+expect 'OpenSSL header package' "$(file_digest "$stage/openssl-headers.deb")" \
+  "$(pin .language.headersDigest)"
+extract_headers "$stage/openssl-headers.deb" "$stage/headers"
+
 # The evaluator gets a copy that holds only verified data and no Git metadata.
 verify_contract "$stage/contract"
 cp -a -- "$root/contract/runner/node_modules" "$stage/contract/runner/node_modules"
@@ -331,7 +449,19 @@ verify_dependencies "$stage/contract"
 # These two installer records are outside the dependency digest.
 rm -f -- "$stage/contract/runner/node_modules/.modules.yaml" \
   "$stage/contract/runner/node_modules/.pnpm-workspace-state-v1.json"
-chmod -R a+rX,go-w "$stage/src" "$stage/fixture" "$stage/contract" "$stage/package-store"
+chmod -R a+rX,go-w "$stage/src" "$stage/fixture" "$stage/contract" "$stage/package-store" \
+  "$stage/headers"
+headers_sha256=$(tree_digest "$stage" headers)
+
+# Everything that a package build reads from the stage.
+verify_build_inputs() {
+  local file
+  verify_store "$stage"
+  expect 'staged headers' "$(tree_digest "$stage" headers)" "$headers_sha256"
+  for file in "${sources[@]}"; do
+    expect "staged source $file" "$(file_digest "$stage/src/$file")" "$(file_digest "$repo/$file")"
+  done
+}
 
 image=$(pin .common.image)
 memory=$(pin .common.memory)
@@ -348,6 +478,7 @@ native_mounts=(
   "${source_mount[@]}"
   --mount "type=bind,src=$root/blood,dst=/blood,readonly"
   --mount "type=bind,src=$stage/package-store,dst=/package-store,readonly"
+  --mount "type=bind,src=$stage/headers,dst=/headers,readonly"
 )
 # Startup tests add only the Node.js executable: no contract checkout, no runner.
 startup_mounts=(
@@ -367,6 +498,7 @@ fixture_mounts=(
 toolchain=(
   "$(pin .common.clang)" "$(pin .common.lld)" "$(pin .common.glibc)"
   "$(pin .language.version)" "$store_path"
+  "$(pin .common.libcrypto)" "$(pin .common.openssl)"
 )
 
 job() { # name uid seconds, then docker arguments, image and command
@@ -400,24 +532,28 @@ evaluator isolation 60 isolation
 stop_fixture
 
 # The strict schema gate on the complete canonical seed runs before the loader.
-evaluator node 300 node "$(pin .common.node.version)" "$(pin .common.pnpm.version)"
+if [[ $mode != domain ]]; then
+  evaluator node 300 node "$(pin .common.node.version)" "$(pin .common.pnpm.version)"
+fi
 
-verify_store "$stage"
+verify_build_inputs
 job native 10002 600 "${native_mounts[@]}" \
   --entrypoint bash "$image" /src/ci/isolated.sh native "${toolchain[@]}"
 
-# Canonical phase: the verified original seed, read-only, at the only valid path.
-verify_store "$stage"
-expect 'seed' "$(file_digest "$stage/contract/examples/seed.yaml")" "$(pin .contract.seed)"
-job startup-canonical 10002 600 "${startup_mounts[@]}" \
-  --mount "type=bind,src=$stage/contract/examples/seed.yaml,dst=/fixtures/seed.yaml,readonly" \
-  --entrypoint bash "$image" /src/ci/isolated.sh startup canonical "${toolchain[@]}"
+if [[ $mode != domain ]]; then
+  # Canonical phase: the verified original seed, read-only, at the only valid path.
+  verify_build_inputs
+  expect 'seed' "$(file_digest "$stage/contract/examples/seed.yaml")" "$(pin .contract.seed)"
+  job startup-canonical 10002 600 "${startup_mounts[@]}" \
+    --mount "type=bind,src=$stage/contract/examples/seed.yaml,dst=/fixtures/seed.yaml,readonly" \
+    --entrypoint bash "$image" /src/ci/isolated.sh startup canonical "${toolchain[@]}"
 
-# Synthetic phase: an empty disposable directory and no contract data at all.
-verify_store "$stage"
-job startup-synthetic 10002 600 "${startup_mounts[@]}" \
-  --tmpfs "/fixtures:rw,noexec,nosuid,nodev,mode=1777,size=16m" \
-  --entrypoint bash "$image" /src/ci/isolated.sh startup synthetic "${toolchain[@]}"
+  # Synthetic phase: an empty disposable directory and no contract data at all.
+  verify_build_inputs
+  job startup-synthetic 10002 600 "${startup_mounts[@]}" \
+    --tmpfs "/fixtures:rw,noexec,nosuid,nodev,mode=1777,size=16m" \
+    --entrypoint bash "$image" /src/ci/isolated.sh startup synthetic "${toolchain[@]}"
+fi
 
 if [[ $mode == run ]]; then
   for control in match mismatch; do
@@ -427,14 +563,11 @@ if [[ $mode == run ]]; then
   done
 fi
 
-for file in "${sources[@]}"; do
-  expect "checkout file $file" "$(file_digest "$repo/$file")" "$(file_digest "$stage/src/$file")"
-done
+verify_build_inputs
 expect 'package.blood' "$(file_digest "$repo/package.blood")" "$MANIFEST_SHA256"
 expect 'package.lock' "$(file_digest "$repo/package.lock")" "$LOCK_SHA256"
-verify_store "$stage"
-if [[ $mode == seed ]]; then
-  printf 'check: seed checks pass\n'
-else
-  printf 'check: pass\n'
-fi
+case $mode in
+  seed) printf 'check: seed checks pass\n' ;;
+  domain) printf 'check: domain checks pass\n' ;;
+  *) printf 'check: pass\n' ;;
+esac

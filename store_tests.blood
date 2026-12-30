@@ -1,0 +1,318 @@
+namespace trial
+
+priv struct Racer { met: bool, outcome: Outcome, value: str, entered: u64, left: u64 }
+
+priv fn store_filled(byte: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push(byte) }
+    out
+}
+
+priv fn store_zero_random() -> Option<Vec<u8>> { .Some(store_filled(0u8, 32)) }
+
+priv fn store_short_random() -> Option<Vec<u8>> { .Some(store_filled(0u8, 31)) }
+
+priv fn store_no_random() -> Option<Vec<u8>> { .None }
+
+priv fn store_no_hash(_data: [u8]) -> Option<Vec<u8>> { .None }
+
+priv fn store_short_hash(_data: [u8]) -> Option<Vec<u8>> { .Some(store_filled(0u8, 31)) }
+
+// Direct reads of what the store holds, for tests only.
+priv fn store_code_count(store: Store) -> u64 {
+    store.ledger.with { mut ledger => ledger.codes.len() }
+}
+
+priv fn store_handle_count(store: Store) -> u64 {
+    store.ledger.with { mut ledger => ledger.handles.len() }
+}
+
+priv fn store_bearer_at(store: Store, secs: u64) -> str needs { TrialCrypto } {
+    let code = grant_code_at(store, secs, grant_challenge())
+    let got = grant_exchange(store, live_provider(), secs, grant_valid_request(code))
+    assert got.outcome == Outcome.Accepted
+    got.value.clone()
+}
+
+priv fn store_is_opaque(text: [u8]) -> bool {
+    if text.len() != 43 { return false }
+    for i in 0..text.len() {
+        let c = text[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let other = (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !(letter || other) { return false }
+    }
+    true
+}
+
+// Each round is a sequentially consistent update, and the result is read back
+// from the counter instead of being known from the loop bound.
+priv fn store_spin(rounds: u64) -> u64 {
+    let ticks = std.sync.Atomic.new(0u64)
+    for _ in 0..rounds {
+        let _ = ticks.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    ticks.load(std.sync.Ordering.SeqCst)
+}
+
+// Widens the window between validation and commit for a non-atomic store.
+// The live draw follows only after the spin has finished.
+priv fn store_slow_gate() -> bool {
+    store_spin(2000000) == 2000000
+}
+
+// Returns true only if both consumers were running at the same time.
+priv fn store_race_meet(arrived: std.sync.Atomic<u64>) -> bool {
+    let _ = arrived.fetch_add(1, std.sync.Ordering.SeqCst)
+    loop (spins: u64 = 0) {
+        if arrived.load(std.sync.Ordering.SeqCst) >= 2 { break true }
+        if spins >= 500000000 { break false }
+        continue(spins + 1)
+    }
+}
+
+priv fn store_refusal_outcome(refusal: GrantError) -> Outcome {
+    match refusal {
+        .InvalidRequest => Outcome.InvalidRequest,
+        .InvalidScope => Outcome.InvalidScope,
+        .InvalidGrant => Outcome.InvalidGrant,
+        .Unavailable => Outcome.Unavailable,
+    }
+}
+
+// Consumes through the store's own lock and the function store_exchange
+// delegates to. The tickets order the start and end of both calls.
+priv fn store_race_consume(ledger: std.sync.Mutex<Ledger>, arrived: std.sync.Atomic<u64>, tickets: std.sync.Atomic<u64>, code: str) -> Racer needs { TrialCrypto } {
+    let request = grant_valid_request(code)
+    let slow = Provider { random: .LiveAfter(store_slow_gate), sha256: .Live }
+    let met = store_race_meet(arrived)
+    let entered = tickets.fetch_add(1, std.sync.Ordering.SeqCst)
+    let result = store_exchange_locked(ledger, slow, instant_from_secs(1001), request)
+    let left = tickets.fetch_add(1, std.sync.Ordering.SeqCst)
+    match move result {
+        .Ok(bearer) => Racer { met, outcome: Outcome.Accepted, value: bearer, entered, left },
+        .Err(refusal) => Racer { met, outcome: store_refusal_outcome(refusal), value: "", entered, left },
+    }
+}
+
+priv fn store_race_check(store: Store, first: Racer, second: Racer, overlaps: std.sync.Atomic<u64>) {
+    assert first.met && second.met
+    let first_won = first.outcome == Outcome.Accepted && second.outcome == Outcome.InvalidGrant
+    let second_won = second.outcome == Outcome.Accepted && first.outcome == Outcome.InvalidGrant
+    assert first_won || second_won
+    let winner = if first_won { first.value.clone() } else { second.value.clone() }
+    assert grant_matches(store, 1002, winner, "alice", "client-public")
+    assert store_code_count(store) == 1
+    assert store_handle_count(store) == 1
+    if first.entered < second.left && second.entered < first.left {
+        let _ = overlaps.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+// `ledger` is the lock inside `store`. The tasks capture it, never the Store.
+priv fn store_race_run(store: Store, ledger: std.sync.Mutex<Ledger>, code: str, overlaps: std.sync.Atomic<u64>) needs { std.tasks.Tasks, TrialCrypto } {
+    let arrived = std.sync.Atomic.new(0u64)
+    let tickets = std.sync.Atomic.new(0u64)
+    scope {
+        let left = fork { store_race_consume(ledger, arrived, tickets, code) }
+        let right = fork { store_race_consume(ledger, arrived, tickets, code) }
+        let first = std.tasks.Task.join_ok(move left)
+        let second = std.tasks.Task.join_ok(move right)
+        store_race_check(store, first, second, overlaps)
+    }
+}
+
+priv fn store_race_round(overlaps: std.sync.Atomic<u64>) needs { std.tasks.Tasks, TrialCrypto } {
+    let store = store_new()
+    defer store_close(move store)
+    let code = grant_code_at(store, 1000, grant_challenge())
+    store_race_run(store, store.ledger, code, overlaps)
+}
+
+test "codes and handles are distinct 32-byte base64url values" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let first_code = grant_code_at(store, 1000, grant_challenge())
+        let second_code = grant_code_at(store, 1000, grant_challenge())
+        let first = grant_exchange(store, live_provider(), 1001, grant_valid_request(first_code))
+        let second = grant_exchange(store, live_provider(), 1001, grant_valid_request(second_code))
+        assert first.outcome == Outcome.Accepted
+        assert second.outcome == Outcome.Accepted
+        let shaped = store_is_opaque(first_code) && store_is_opaque(second_code) && store_is_opaque(first.value) && store_is_opaque(second.value)
+        assert shaped
+        let distinct = first_code != second_code && first.value != second.value && first.value != first_code && second.value != second_code
+        assert distinct
+    }
+}
+
+test "a handle is usable 299 seconds after exchange" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let bearer = store_bearer_at(store, 2000)
+        assert grant_matches(store, 2299, bearer, "alice", "client-public")
+    }
+}
+
+test "a handle is refused 300 seconds after exchange" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let bearer = store_bearer_at(store, 2000)
+        assert !grant_visible(store, 2300, bearer)
+    }
+}
+
+test "a handle is refused 301 seconds after exchange" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let bearer = store_bearer_at(store, 2000)
+        assert !grant_visible(store, 2301, bearer)
+    }
+}
+
+test "handle lifetime starts at exchange, not at code issue" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 5000, grant_challenge())
+        let got = grant_exchange(store, live_provider(), 5100, grant_valid_request(code))
+        assert got.outcome == Outcome.Accepted
+        assert grant_visible(store, 5399, got.value)
+        assert !grant_visible(store, 5400, got.value)
+    }
+}
+
+test "only an issued handle reads a grant" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_challenge())
+        assert !grant_visible(store, 1001, "")
+        assert !grant_visible(store, 1001, "not-a-handle")
+        assert !grant_visible(store, 1001, grant_repeat("A", 43))
+        assert !grant_visible(store, 1001, code)
+    }
+}
+
+test "a fresh store does not recognize an earlier store's handle" {
+    provide { TrialCrypto } {
+        let earlier = store_new()
+        defer store_close(move earlier)
+        let later = store_new()
+        defer store_close(move later)
+        let bearer = store_bearer_at(earlier, 1000)
+        assert grant_visible(earlier, 1001, bearer)
+        assert !grant_visible(later, 1001, bearer)
+    }
+}
+
+test "a colliding code is refused and never overwrites the first binding" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let fixed = Provider { random: .Supplied(store_zero_random), sha256: .Live }
+        let first = grant_issue(store, fixed, 1000, grant_code_request(grant_challenge()))
+        assert first.outcome == Outcome.Accepted
+        let second = grant_issue(store, fixed, 1001, grant_other_code_request())
+        assert second.outcome == Outcome.Unavailable
+        assert store_code_count(store) == 1
+        let crossed = grant_request(first.value, "app-main", "https://main.example/cb", grant_verifier())
+        assert grant_outcome(store, 1002, crossed) == Outcome.InvalidGrant
+        let got = grant_exchange(store, live_provider(), 1003, grant_valid_request(first.value))
+        assert got.outcome == Outcome.Accepted
+        assert grant_matches(store, 1004, got.value, "alice", "client-public")
+    }
+}
+
+test "a colliding handle neither overwrites a grant nor consumes the code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let fixed = Provider { random: .Supplied(store_zero_random), sha256: .Live }
+        let first_code = grant_code_at(store, 1000, grant_challenge())
+        let second_code = grant_issue(store, live_provider(), 1000, grant_other_code_request())
+        assert second_code.outcome == Outcome.Accepted
+
+        let first = grant_exchange(store, fixed, 1001, grant_valid_request(first_code))
+        assert first.outcome == Outcome.Accepted
+        let request = grant_request(second_code.value, "app-main", "https://main.example/cb", grant_verifier())
+        let collided = grant_exchange(store, fixed, 1002, request)
+        assert collided.outcome == Outcome.Unavailable
+        assert store_handle_count(store) == 1
+        assert grant_matches(store, 1003, first.value, "alice", "client-public")
+
+        let retried = grant_exchange(store, live_provider(), 1004, request)
+        assert retried.outcome == Outcome.Accepted
+        assert store_handle_count(store) == 2
+        assert grant_matches(store, 1005, retried.value, "erin", "app-main")
+        assert grant_matches(store, 1005, first.value, "alice", "client-public")
+    }
+}
+
+test "failed or short randomness issues no code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let absent = Provider { random: .Supplied(store_no_random), sha256: .Live }
+        let short = Provider { random: .Supplied(store_short_random), sha256: .Live }
+        let first = grant_issue(store, absent, 1000, grant_code_request(grant_challenge()))
+        assert first.outcome == Outcome.Unavailable
+        assert store_code_count(store) == 0
+        let second = grant_issue(store, short, 1000, grant_code_request(grant_challenge()))
+        assert second.outcome == Outcome.Unavailable
+        assert store_code_count(store) == 0
+        assert store_handle_count(store) == 0
+    }
+}
+
+test "failed or short randomness at exchange does not consume the code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let absent = Provider { random: .Supplied(store_no_random), sha256: .Live }
+        let short = Provider { random: .Supplied(store_short_random), sha256: .Live }
+        let code = grant_code_at(store, 1000, grant_challenge())
+        let first = grant_exchange(store, absent, 1001, grant_valid_request(code))
+        assert first.outcome == Outcome.Unavailable
+        assert store_handle_count(store) == 0
+        let second = grant_exchange(store, short, 1001, grant_valid_request(code))
+        assert second.outcome == Outcome.Unavailable
+        assert store_handle_count(store) == 0
+        assert grant_outcome(store, 1002, grant_valid_request(code)) == Outcome.Accepted
+        assert store_handle_count(store) == 1
+    }
+}
+
+test "a failed or short digest commits no grant and does not consume the code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let absent = Provider { random: .Supplied(store_zero_random), sha256: .Supplied(store_no_hash) }
+        let short = Provider { random: .Supplied(store_zero_random), sha256: .Supplied(store_short_hash) }
+        let code = grant_code_at(store, 1000, grant_challenge())
+        let first = grant_exchange(store, absent, 1001, grant_valid_request(code))
+        assert first.outcome == Outcome.Unavailable
+        assert store_handle_count(store) == 0
+        let second = grant_exchange(store, short, 1001, grant_valid_request(code))
+        assert second.outcome == Outcome.Unavailable
+        assert store_handle_count(store) == 0
+        assert !grant_visible(store, 1002, grant_repeat("A", 43))
+        assert grant_outcome(store, 1003, grant_valid_request(code)) == Outcome.Accepted
+        assert store_handle_count(store) == 1
+    }
+}
+
+@timeout(ms: 120000)
+test "two simultaneous consumers of one code commit exactly once" {
+    provide { std.tasks.PoolTasks, TrialCrypto } {
+        assert std.tasks.Tasks.width() >= 2
+        let overlaps = std.sync.Atomic.new(0u64)
+        for _ in 0..25 {
+            store_race_round(overlaps)
+        }
+        assert overlaps.load(std.sync.Ordering.SeqCst) > 0
+    }
+}

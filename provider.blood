@@ -1,0 +1,85 @@
+namespace trial
+
+/// The only foreign calls in the trial, both implemented in provider.c.
+/// Each returns 1 only when OpenSSL reported success.
+/// Only a root (`main` or a test) can provide this authority.
+///
+/// `shareable` asserts that both C functions may run on several threads at once.
+/// provider.c has no static or global state and retains no pointer. Each call
+/// writes only its caller's output buffer. `trial_random` uses RAND_priv_bytes,
+/// which draws from a thread-local DRBG. `trial_sha256` uses one-shot EVP_Digest,
+/// with no context supplied or shared by the adapter. This relies on the pinned
+/// OpenSSL 3.0 build having thread support (its headers define OPENSSL_THREADS).
+/// Review this assertion again if provider.c or the OpenSSL pin changes.
+priv shareable extern service TrialCrypto {
+    fn random(mut out: [u8]) -> i32 = "trial_random";
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "trial_sha256";
+}
+
+/// Where random bytes come from. Production code builds only `.Live`.
+/// The other variants are in-process replacements built by tests.
+/// `.LiveAfter` draws live bytes only after its gate has returned true.
+@derive(Copy)
+pub enum RandomSource {
+    Live,
+    LiveAfter(fn() -> bool),
+    Supplied(fn() -> Option<Vec<u8>>),
+}
+
+/// Where SHA-256 comes from. Production code builds only `.Live`.
+@derive(Copy)
+pub enum HashSource {
+    Live,
+    Supplied(fn([u8]) -> Option<Vec<u8>>),
+}
+
+/// Secure randomness and SHA-256. Tests inject failures by building their own.
+@derive(Copy)
+pub struct Provider {
+    pub random: RandomSource
+    pub sha256: HashSource
+}
+
+priv fn live_provider() -> Provider {
+    Provider { random: .Live, sha256: .Live }
+}
+
+priv fn provider_random(provider: Provider) -> Option<Vec<u8>> needs { TrialCrypto } {
+    match provider.random {
+        .Live => live_random(),
+        .LiveAfter(gate) => if gate() { live_random() } else { .None },
+        .Supplied(source) => source(),
+    }
+}
+
+priv fn provider_sha256(provider: Provider, data: [u8]) -> Option<Vec<u8>> needs { TrialCrypto } {
+    match provider.sha256 {
+        .Live => live_sha256(data),
+        // The result is returned to the caller, so it is copied explicitly
+        // and cannot remain tied to the borrowed input.
+        .Supplied(source) => source(data).clone(),
+    }
+}
+
+/// Unpadded base64url (RFC 4648 section 5).
+priv fn encode_unpadded(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn live_buffer() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..32 { out.push(0u8) }
+    out
+}
+
+priv fn live_random() -> Option<Vec<u8>> needs { TrialCrypto } {
+    let out = live_buffer()
+    let status = TrialCrypto.random(mut out)
+    if status == 1 { .Some(out) } else { .None }
+}
+
+priv fn live_sha256(data: [u8]) -> Option<Vec<u8>> needs { TrialCrypto } {
+    let out = live_buffer()
+    let status = TrialCrypto.sha256(data, mut out)
+    if status == 1 { .Some(out) } else { .None }
+}

@@ -3,7 +3,17 @@ Package {
     entry: "trial.main"
     toolchain: "0.0.25"
     caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "yaml", source: .Blood, caps: [] }
     ]
+    ffi: Ffi {
+        symbols: ["trial_random", "trial_sha256"]
+        linux: Link {
+            c_sources: ["provider.c"]
+            include_dirs: ["vendor/include", "vendor/include/x86_64-linux-gnu"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["crypto"]
+        }
+    }
 }

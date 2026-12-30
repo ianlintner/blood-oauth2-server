@@ -1,0 +1,155 @@
+namespace trial
+
+priv struct CodeRecord {
+    code: str
+    owner: str
+    client_id: str
+    redirect_uri: str
+    granted_scope: str
+    challenge: str
+    expires: Instant
+    spent: bool
+}
+
+priv struct HandleRecord {
+    handle: str
+    grant: Grant
+    expires: Instant
+}
+
+priv struct Ledger {
+    codes: Vec<CodeRecord>
+    handles: Vec<HandleRecord>
+}
+
+/// Memory-only state behind one lock. Every read and write of codes and
+/// handles happens inside it. Records are never replaced or removed.
+pub linear struct Store {
+    priv ledger: std.sync.Mutex<Ledger>
+}
+
+priv fn store_new() -> Store {
+    let codes: Vec<CodeRecord> = []
+    let handles: Vec<HandleRecord> = []
+    Store { ledger: std.sync.Mutex.new(Ledger { codes, handles }) }
+}
+
+priv fn store_close(move store: Store) {
+    let Store { ledger } = move store
+    let _ = std.sync.Mutex.into_inner(move ledger)
+}
+
+priv fn store_issue_code(store: Store, provider: Provider, now: Instant, request: CodeRequest) -> str needs { TrialCrypto } fails { GrantError } {
+    if !challenge_is_valid(request.challenge) { fail .InvalidRequest }
+    if request.requested_scope.len() > 0 { fail .InvalidScope }
+    let issued = store.ledger.with { mut ledger => ledger_add_code(mut ledger, provider, now, request) }
+    match move issued {
+        .Some(code) => code,
+        .None => fail .Unavailable,
+    }
+}
+
+/// Validation, handle creation and code consumption are one critical section.
+priv fn store_exchange(store: Store, provider: Provider, now: Instant, request: ExchangeRequest) -> str needs { TrialCrypto } fails { GrantError } {
+    let result = store_exchange_locked(store.ledger, provider, now, request)
+    match move result {
+        .Ok(handle) => handle,
+        .Err(refusal) => fail refusal,
+    }
+}
+
+priv fn store_grant_for(store: Store, now: Instant, bearer: str) -> Option<Grant> {
+    store.ledger.with { mut ledger => ledger_lookup(ledger, now, bearer) }
+}
+
+// The whole exchange under one lock acquisition. It takes the store's lock
+// rather than the Store, so concurrent tasks can borrow what they need while
+// the Store itself stays linear and uncaptured.
+priv fn store_exchange_locked(ledger: std.sync.Mutex<Ledger>, provider: Provider, now: Instant, request: ExchangeRequest) -> Result<str, GrantError> needs { TrialCrypto } {
+    ledger.with { mut held => ledger_exchange(mut held, provider, now, request) }
+}
+
+// A fresh 32-byte value in its wire form, or nothing if the provider failed.
+priv fn ledger_draw(provider: Provider) -> Option<str> needs { TrialCrypto } {
+    match provider_random(provider) {
+        .Some(bytes) if bytes.len() == 32 => .Some(encode_unpadded(bytes)),
+        .Some(_) => .None,
+        .None => .None,
+    }
+}
+
+priv fn ledger_find_code(ledger: Ledger, code: str) -> Option<u64> {
+    for i in 0..ledger.codes.len() {
+        if ledger.codes[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ledger_has_handle(ledger: Ledger, handle: str) -> bool {
+    for i in 0..ledger.handles.len() {
+        if ledger.handles[i].handle == handle { return true }
+    }
+    false
+}
+
+priv fn ledger_add_code(mut ledger: Ledger, provider: Provider, now: Instant, request: CodeRequest) -> Option<str> needs { TrialCrypto } {
+    let .Some(code) = ledger_draw(provider) else { return .None }
+    if ledger_find_code(ledger, code) is .Some(_) { return .None }
+    ledger.codes.push(CodeRecord {
+        code: code.clone(),
+        owner: request.owner.clone(),
+        client_id: request.client_id.clone(),
+        redirect_uri: request.redirect_uri.clone(),
+        granted_scope: "",
+        challenge: request.challenge.clone(),
+        expires: instant_plus(now, code_lifetime()),
+        spent: false,
+    })
+    .Some(code)
+}
+
+priv fn ledger_exchange(mut ledger: Ledger, provider: Provider, now: Instant, request: ExchangeRequest) -> Result<str, GrantError> needs { TrialCrypto } {
+    let .Some(at) = ledger_find_code(ledger, request.code) else { return .Err(.InvalidGrant) }
+    if ledger.codes[at].spent { return .Err(.InvalidGrant) }
+    if !instant_is_before(now, ledger.codes[at].expires) { return .Err(.InvalidGrant) }
+    if ledger.codes[at].client_id != request.client_id { return .Err(.InvalidGrant) }
+    if ledger.codes[at].redirect_uri != request.redirect_uri { return .Err(.InvalidGrant) }
+    match request.verifier {
+        .Some(verifier) => ledger_redeem(mut ledger, provider, now, at, verifier),
+        .None => .Err(.InvalidGrant),
+    }
+}
+
+// Called only for an unspent, unexpired, correctly bound code. Nothing is
+// written until every step that can fail has succeeded.
+priv fn ledger_redeem(mut ledger: Ledger, provider: Provider, now: Instant, at: u64, verifier: str) -> Result<str, GrantError> needs { TrialCrypto } {
+    if !verifier_is_valid(verifier) { return .Err(.InvalidGrant) }
+    let .Some(derived) = pkce_challenge(provider, verifier) else { return .Err(.Unavailable) }
+    if derived != ledger.codes[at].challenge { return .Err(.InvalidGrant) }
+    let .Some(handle) = ledger_draw(provider) else { return .Err(.Unavailable) }
+    if ledger_has_handle(ledger, handle) { return .Err(.Unavailable) }
+    let grant = Grant {
+        owner: ledger.codes[at].owner.clone(),
+        client_id: ledger.codes[at].client_id.clone(),
+        granted_scope: ledger.codes[at].granted_scope.clone(),
+    }
+    ledger.handles.push(HandleRecord {
+        handle: handle.clone(),
+        grant,
+        expires: instant_plus(now, handle_lifetime()),
+    })
+    ledger.codes[at].spent = true
+    .Ok(handle)
+}
+
+priv fn ledger_lookup(ledger: Ledger, now: Instant, bearer: str) -> Option<Grant> {
+    for i in 0..ledger.handles.len() {
+        if ledger.handles[i].handle == bearer {
+            if instant_is_before(now, ledger.handles[i].expires) {
+                return .Some(ledger.handles[i].grant.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}

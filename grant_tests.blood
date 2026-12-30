@@ -1,0 +1,306 @@
+namespace trial
+
+// Assertions compare booleans, counts or value-free outcomes only, so a failing
+// test cannot print a code, handle or verifier.
+
+@derive(Copy, Eq, Show)
+priv enum Outcome { Accepted, InvalidRequest, InvalidScope, InvalidGrant, Unavailable }
+
+priv struct Attempt { outcome: Outcome, value: str }
+
+priv fn grant_verifier() -> str { "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" }
+
+priv fn grant_challenge() -> str { "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" }
+
+priv fn grant_repeat(piece: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+priv fn grant_digest_text(input: str) -> str needs { TrialCrypto } {
+    match provider_sha256(live_provider(), input) {
+        .Some(digest) => encode_unpadded(digest),
+        .None => "",
+    }
+}
+
+priv fn grant_code_request(challenge: str) -> CodeRequest {
+    CodeRequest {
+        owner: "alice",
+        client_id: "client-public",
+        redirect_uri: "https://client.example/callback",
+        requested_scope: "",
+        challenge: challenge.clone(),
+    }
+}
+
+priv fn grant_other_code_request() -> CodeRequest {
+    CodeRequest {
+        owner: "erin",
+        client_id: "app-main",
+        redirect_uri: "https://main.example/cb",
+        requested_scope: "",
+        challenge: grant_challenge(),
+    }
+}
+
+priv fn grant_request(code: str, client_id: str, redirect_uri: str, verifier: str) -> ExchangeRequest {
+    ExchangeRequest {
+        code: code.clone(),
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        verifier: .Some(verifier.clone()),
+    }
+}
+
+priv fn grant_valid_request(code: str) -> ExchangeRequest {
+    grant_request(code, "client-public", "https://client.example/callback", grant_verifier())
+}
+
+priv fn grant_request_without_verifier(code: str) -> ExchangeRequest {
+    ExchangeRequest {
+        code: code.clone(),
+        client_id: "client-public",
+        redirect_uri: "https://client.example/callback",
+        verifier: .None,
+    }
+}
+
+priv fn grant_issue(store: Store, provider: Provider, secs: u64, request: CodeRequest) -> Attempt needs { TrialCrypto } {
+    try {
+        let code = store_issue_code(store, provider, instant_from_secs(secs), request)?
+        Attempt { outcome: Outcome.Accepted, value: code }
+    } catch {
+        GrantError.InvalidRequest => Attempt { outcome: Outcome.InvalidRequest, value: "" }
+        GrantError.InvalidScope => Attempt { outcome: Outcome.InvalidScope, value: "" }
+        GrantError.InvalidGrant => Attempt { outcome: Outcome.InvalidGrant, value: "" }
+        GrantError.Unavailable => Attempt { outcome: Outcome.Unavailable, value: "" }
+    }
+}
+
+priv fn grant_exchange(store: Store, provider: Provider, secs: u64, request: ExchangeRequest) -> Attempt needs { TrialCrypto } {
+    try {
+        let bearer = store_exchange(store, provider, instant_from_secs(secs), request)?
+        Attempt { outcome: Outcome.Accepted, value: bearer }
+    } catch {
+        GrantError.InvalidRequest => Attempt { outcome: Outcome.InvalidRequest, value: "" }
+        GrantError.InvalidScope => Attempt { outcome: Outcome.InvalidScope, value: "" }
+        GrantError.InvalidGrant => Attempt { outcome: Outcome.InvalidGrant, value: "" }
+        GrantError.Unavailable => Attempt { outcome: Outcome.Unavailable, value: "" }
+    }
+}
+
+priv fn grant_outcome(store: Store, secs: u64, request: ExchangeRequest) -> Outcome needs { TrialCrypto } {
+    let got = grant_exchange(store, live_provider(), secs, request)
+    got.outcome
+}
+
+priv fn grant_code_at(store: Store, secs: u64, challenge: str) -> str needs { TrialCrypto } {
+    let got = grant_issue(store, live_provider(), secs, grant_code_request(challenge))
+    assert got.outcome == Outcome.Accepted
+    got.value.clone()
+}
+
+priv fn grant_visible(store: Store, secs: u64, bearer: str) -> bool {
+    match store_grant_for(store, instant_from_secs(secs), bearer) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn grant_matches(store: Store, secs: u64, bearer: str, owner: str, client_id: str) -> bool {
+    match store_grant_for(store, instant_from_secs(secs), bearer) {
+        .Some(found) => found.owner == owner && found.client_id == client_id && found.granted_scope == "",
+        .None => false,
+    }
+}
+
+test "verifier syntax is 43 to 128 unreserved ASCII characters" {
+    assert !verifier_is_valid("")
+    assert !verifier_is_valid(grant_repeat("a", 42))
+    assert verifier_is_valid(grant_repeat("a", 43))
+    assert verifier_is_valid(grant_repeat("a", 128))
+    assert !verifier_is_valid(grant_repeat("a", 129))
+    let marks = grant_repeat("a", 33)
+    marks.push("-._~AZaz09")
+    assert verifier_is_valid(marks)
+    for bad in ["+", "/", "=", " ", "%", "é"] {
+        let candidate = grant_repeat("a", 42)
+        candidate.push(bad)
+        assert !verifier_is_valid(candidate)
+    }
+}
+
+test "challenge syntax is an unpadded base64url SHA-256 digest" {
+    assert challenge_is_valid(grant_challenge())
+    assert !challenge_is_valid("")
+    assert !challenge_is_valid(grant_repeat("A", 42))
+    assert !challenge_is_valid(grant_repeat("A", 44))
+    let padded = grant_challenge()
+    padded.push("=")
+    assert !challenge_is_valid(padded)
+    for bad in ["+", "/", "=", ".", "~", " "] {
+        let candidate = grant_repeat("A", 42)
+        candidate.push(bad)
+        assert !challenge_is_valid(candidate)
+    }
+    // The known challenge with a final character whose unused bits are not zero.
+    assert !challenge_is_valid("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN")
+}
+
+test "an invalid challenge commits no code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let fixed = Provider { random: .Supplied(store_zero_random), sha256: .Live }
+        let got = grant_issue(store, fixed, 1000, grant_code_request("too-short"))
+        assert got.outcome == Outcome.InvalidRequest
+        assert store_code_count(store) == 0
+        let request = grant_valid_request(grant_repeat("A", 43))
+        assert grant_outcome(store, 1001, request) == Outcome.InvalidGrant
+        // The fixed draw is still free, and the count does see a stored code.
+        let valid = grant_issue(store, fixed, 1002, grant_code_request(grant_challenge()))
+        assert valid.outcome == Outcome.Accepted
+        assert store_code_count(store) == 1
+    }
+}
+
+test "a nonempty scope is refused and commits no code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let fixed = Provider { random: .Supplied(store_zero_random), sha256: .Live }
+        let scoped = CodeRequest {
+            owner: "alice",
+            client_id: "client-public",
+            redirect_uri: "https://client.example/callback",
+            requested_scope: "profile",
+            challenge: grant_challenge(),
+        }
+        let got = grant_issue(store, fixed, 1000, scoped)
+        assert got.outcome == Outcome.InvalidScope
+        assert store_code_count(store) == 0
+        let request = grant_valid_request(grant_repeat("A", 43))
+        assert grant_outcome(store, 1001, request) == Outcome.InvalidGrant
+    }
+}
+
+test "a code is accepted 119 seconds after issue" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_challenge())
+        assert grant_outcome(store, 1119, grant_valid_request(code)) == Outcome.Accepted
+    }
+}
+
+test "a code is refused 120 seconds after issue" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_challenge())
+        assert grant_outcome(store, 1120, grant_valid_request(code)) == Outcome.InvalidGrant
+    }
+}
+
+test "a code is refused 121 seconds after issue" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_challenge())
+        assert grant_outcome(store, 1121, grant_valid_request(code)) == Outcome.InvalidGrant
+    }
+}
+
+test "rejected exchanges do not consume and a corrected retry succeeds" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_challenge())
+        let client = "client-public"
+        let callback = "https://client.example/callback"
+
+        assert grant_outcome(store, 1001, grant_request_without_verifier(code)) == Outcome.InvalidGrant
+        for verifier in ["", "short", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXx"] {
+            let request = grant_request(code, client, callback, verifier)
+            assert grant_outcome(store, 1001, request) == Outcome.InvalidGrant
+        }
+        let too_long = grant_request(code, client, callback, grant_repeat("a", 129))
+        assert grant_outcome(store, 1001, too_long) == Outcome.InvalidGrant
+        for other_client in ["", "client-other", "client-public "] {
+            let request = grant_request(code, other_client, callback, grant_verifier())
+            assert grant_outcome(store, 1001, request) == Outcome.InvalidGrant
+        }
+        for other_callback in ["", "https://client.example/callback/", "https://CLIENT.example/callback", "https://client.example/Callback", "https://client.example/callback?x=1"] {
+            let request = grant_request(code, client, other_callback, grant_verifier())
+            assert grant_outcome(store, 1001, request) == Outcome.InvalidGrant
+        }
+        assert grant_outcome(store, 1001, grant_valid_request("not-an-issued-code")) == Outcome.InvalidGrant
+
+        assert grant_outcome(store, 1002, grant_valid_request(code)) == Outcome.Accepted
+    }
+}
+
+test "a spent code is refused" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_challenge())
+        assert grant_outcome(store, 1001, grant_valid_request(code)) == Outcome.Accepted
+        assert grant_outcome(store, 1002, grant_valid_request(code)) == Outcome.InvalidGrant
+    }
+}
+
+test "the committed grant carries the binding of its own code" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let issued = grant_issue(store, live_provider(), 1000, grant_other_code_request())
+        assert issued.outcome == Outcome.Accepted
+        assert grant_outcome(store, 1001, grant_valid_request(issued.value)) == Outcome.InvalidGrant
+        let request = grant_request(issued.value, "app-main", "https://main.example/cb", grant_verifier())
+        let got = grant_exchange(store, live_provider(), 1002, request)
+        assert got.outcome == Outcome.Accepted
+        assert grant_matches(store, 1003, got.value, "erin", "app-main")
+    }
+}
+
+test "the raw verifier used as challenge does not verify" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let code = grant_code_at(store, 1000, grant_verifier())
+        assert grant_outcome(store, 1001, grant_valid_request(code)) == Outcome.InvalidGrant
+    }
+}
+
+test "a malformed verifier is refused even when its digest matches" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        let short = grant_repeat("a", 42)
+        let long = grant_repeat("a", 129)
+        let plus = grant_repeat("a", 42)
+        plus.push("+")
+        for verifier in [short, long, plus] {
+            let challenge = grant_digest_text(verifier)
+            let code = grant_code_at(store, 1000, challenge)
+            let request = grant_request(code, "client-public", "https://client.example/callback", verifier)
+            assert grant_outcome(store, 1001, request) == Outcome.InvalidGrant
+        }
+    }
+}
+
+test "the shortest and longest valid verifiers exchange" {
+    provide { TrialCrypto } {
+        let store = store_new()
+        defer store_close(move store)
+        for length in [43u64, 128u64] {
+            let verifier = grant_repeat("~", length)
+            let code = grant_code_at(store, 1000, grant_digest_text(verifier))
+            let request = grant_request(code, "client-public", "https://client.example/callback", verifier)
+            assert grant_outcome(store, 1001, request) == Outcome.Accepted
+        }
+    }
+}

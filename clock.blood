@@ -1,0 +1,26 @@
+namespace trial
+
+/// A whole-second reading of an injected clock. It never comes from a request.
+@derive(Copy)
+pub struct Instant { priv secs: u64 }
+
+/// A validity window in whole seconds.
+@derive(Copy)
+pub struct Lifetime { priv secs: u64 }
+
+priv fn instant_from_secs(secs: u64) -> Instant { Instant { secs } }
+
+priv fn instant_plus(start: Instant, life: Lifetime) -> Instant {
+    Instant { secs: start.secs + life.secs }
+}
+
+/// Validity ends at the deadline, so the comparison is strict.
+priv fn instant_is_before(now: Instant, deadline: Instant) -> bool {
+    now.secs < deadline.secs
+}
+
+priv fn lifetime_from_secs(secs: u64) -> Lifetime { Lifetime { secs } }
+
+priv fn code_lifetime() -> Lifetime { lifetime_from_secs(120) }
+
+priv fn handle_lifetime() -> Lifetime { lifetime_from_secs(300) }

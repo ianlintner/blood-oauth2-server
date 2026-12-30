@@ -1,0 +1,78 @@
+namespace trial
+
+/// Refusals carry no value, so no failure path can echo a secret.
+@derive(Copy, Eq, Show)
+pub enum GrantError { InvalidRequest, InvalidScope, InvalidGrant, Unavailable }
+
+/// What an authenticated and consented authorization binds a code to.
+/// The caller has already validated the client, redirect and consent.
+pub struct CodeRequest {
+    pub owner: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub requested_scope: str
+    pub challenge: str
+}
+
+pub struct ExchangeRequest {
+    pub code: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub verifier: Option<str>
+}
+
+/// The committed facts a handle stands for.
+pub struct Grant {
+    pub owner: str
+    pub client_id: str
+    pub granted_scope: str
+}
+
+/// RFC 7636 section 4.1: 43 to 128 unreserved ASCII characters.
+priv fn verifier_is_valid(verifier: str) -> bool {
+    pkce_verifier_bytes(verifier)
+}
+
+/// An unpadded base64url encoding of exactly 32 bytes.
+priv fn challenge_is_valid(challenge: str) -> bool {
+    pkce_challenge_bytes(challenge)
+}
+
+/// BASE64URL(SHA256(verifier)). `.None` means the provider failed.
+priv fn pkce_challenge(provider: Provider, verifier: str) -> Option<str> needs { TrialCrypto } {
+    match provider_sha256(provider, verifier) {
+        .Some(digest) if digest.len() == 32 => .Some(encode_unpadded(digest)),
+        .Some(_) => .None,
+        .None => .None,
+    }
+}
+
+priv fn pkce_is_alphanumeric(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn pkce_verifier_bytes(text: [u8]) -> bool {
+    if text.len() < 43 || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text[i]
+        let allowed = pkce_is_alphanumeric(c) || c == '-' || c == '.' || c == '_' || c == '~'
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn pkce_challenge_bytes(text: [u8]) -> bool {
+    if text.len() != 43 { return false }
+    for i in 0..text.len() {
+        let c = text[i]
+        let allowed = pkce_is_alphanumeric(c) || c == '-' || c == '_'
+        if !allowed { return false }
+    }
+    pkce_is_final_character(text[42])
+}
+
+// 32 bytes leave two zero bits in the last character, so only every fourth
+// alphabet position can end a canonical encoding.
+priv fn pkce_is_final_character(c: u8) -> bool {
+    c == 'A' || c == 'E' || c == 'I' || c == 'M' || c == 'Q' || c == 'U' || c == 'Y' || c == 'c' || c == 'g' || c == 'k' || c == 'o' || c == 's' || c == 'w' || c == '0' || c == '4' || c == '8'
+}
