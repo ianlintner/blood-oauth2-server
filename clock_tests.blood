@@ -1,0 +1,25 @@
+namespace trial
+
+test "a deadline is exclusive and relative to its start" {
+    let start = instant_from_secs(1000)
+    let deadline = instant_plus(start, lifetime_from_secs(10))
+    assert instant_is_before(instant_from_secs(1009), deadline)
+    assert !instant_is_before(instant_from_secs(1010), deadline)
+    assert !instant_is_before(instant_from_secs(1011), deadline)
+}
+
+test "authorization code lifetime is 120 seconds" {
+    let start = instant_from_secs(700)
+    let deadline = instant_plus(start, code_lifetime())
+    assert instant_is_before(instant_from_secs(819), deadline)
+    assert !instant_is_before(instant_from_secs(820), deadline)
+    assert !instant_is_before(instant_from_secs(821), deadline)
+}
+
+test "issued handle lifetime is 300 seconds" {
+    let start = instant_from_secs(700)
+    let deadline = instant_plus(start, handle_lifetime())
+    assert instant_is_before(instant_from_secs(999), deadline)
+    assert !instant_is_before(instant_from_secs(1000), deadline)
+    assert !instant_is_before(instant_from_secs(1001), deadline)
+}

@@ -1,0 +1,114 @@
+namespace trial
+
+priv struct ProviderRun { met: bool, ok: bool, entered: u64, left: u64 }
+
+priv fn provider_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn provider_filled(byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..32 { out.push(byte) }
+    out
+}
+
+// One pass through both adapter functions, checking each result.
+priv fn provider_calls_ok(live: Provider) -> bool needs { TrialCrypto } {
+    let drawn = match (provider_random(live), provider_random(live)) {
+        (.Some(a), .Some(b)) => a.len() == 32 && b.len() == 32 && !provider_same_bytes(a, b),
+        _ => false,
+    }
+    let hashed = match provider_sha256(live, grant_verifier()) {
+        .Some(digest) => encode_unpadded(digest) == grant_challenge(),
+        .None => false,
+    }
+    drawn && hashed
+}
+
+priv fn provider_call_loop(arrived: std.sync.Atomic<u64>, tickets: std.sync.Atomic<u64>) -> ProviderRun needs { TrialCrypto } {
+    let live = live_provider()
+    let met = store_race_meet(arrived)
+    let entered = tickets.fetch_add(1, std.sync.Ordering.SeqCst)
+    let ok = true
+    for _ in 0..2000 {
+        if !provider_calls_ok(live) { ok = false }
+    }
+    let left = tickets.fetch_add(1, std.sync.Ordering.SeqCst)
+    ProviderRun { met, ok, entered, left }
+}
+
+priv fn provider_concurrent_check(first: ProviderRun, second: ProviderRun, overlaps: std.sync.Atomic<u64>) {
+    assert first.met && second.met
+    assert first.ok && second.ok
+    if first.entered < second.left && second.entered < first.left {
+        let _ = overlaps.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+// No lock surrounds these calls, so the two tasks may be in the adapter at once.
+priv fn provider_concurrent_round(overlaps: std.sync.Atomic<u64>) needs { std.tasks.Tasks, TrialCrypto } {
+    let arrived = std.sync.Atomic.new(0u64)
+    let tickets = std.sync.Atomic.new(0u64)
+    scope {
+        let left = fork { provider_call_loop(arrived, tickets) }
+        let right = fork { provider_call_loop(arrived, tickets) }
+        let first = std.tasks.Task.join_ok(move left)
+        let second = std.tasks.Task.join_ok(move right)
+        provider_concurrent_check(first, second, overlaps)
+    }
+}
+
+// A smoke check of the adapter, not a statistical test of randomness or a proof
+// of thread safety.
+@timeout(ms: 120000)
+test "live randomness returns 32 bytes and does not repeat across two draws" {
+    provide { std.tasks.PoolTasks, TrialCrypto } {
+        let live = live_provider()
+        let ok = match (provider_random(live), provider_random(live)) {
+            (.Some(a), .Some(b)) => a.len() == 32 && b.len() == 32 && !provider_same_bytes(a, b),
+            _ => false,
+        }
+        assert ok
+        assert std.tasks.Tasks.width() >= 2
+        let overlaps = std.sync.Atomic.new(0u64)
+        for _ in 0..10 {
+            provider_concurrent_round(overlaps)
+        }
+        assert overlaps.load(std.sync.Ordering.SeqCst) > 0
+    }
+}
+
+test "live SHA-256 of empty input matches the published digest" {
+    provide { TrialCrypto } {
+        let empty: Vec<u8> = []
+        let ok = match provider_sha256(live_provider(), empty) {
+            .Some(digest) => digest.len() == 32 && encode_unpadded(digest) == "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+            .None => false,
+        }
+        assert ok
+    }
+}
+
+test "RFC 7636 Appendix B S256 known answer" {
+    provide { TrialCrypto } {
+        let got = pkce_challenge(live_provider(), "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        let ok = match got {
+            .Some(challenge) => challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            .None => false,
+        }
+        assert ok
+    }
+}
+
+test "32 bytes encode as 43 unpadded base64url characters" {
+    let zeros = encode_unpadded(provider_filled(0u8))
+    let zeros_ok = zeros == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert zeros_ok
+    let ones = encode_unpadded(provider_filled(255u8))
+    let ones_ok = ones == "__________________________________________8"
+    assert ones_ok
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs only inside the hardened containers started by ci/check.sh.
-# Uses bash, coreutils, diffutils, Python 3 and the mounted toolchains.
+# Uses bash, coreutils, diffutils, grep, ldd, Python 3 and the mounted toolchains.
 set -euo pipefail
 
 die() { printf 'isolated: %s\n' "$1" >&2; exit 1; }
@@ -14,6 +14,14 @@ cd /scratch/work
 
 # Private, writable copy of the package store. Set only for native roles.
 store=
+# Pinned digest of the provider library. Set only for native roles.
+provider_digest=
+readonly libcrypto=/usr/lib/x86_64-linux-gnu/libcrypto.so.3
+
+has_digest() { # file, expected SHA-256
+  local sum
+  sum=$(sha256sum <"$1") && [[ ${sum%% *} == "$2" ]]
+}
 
 check_isolation() {
   python3 -I - <<'PY'
@@ -88,16 +96,23 @@ print("startup: no TCP listener")
 PY
 }
 
-# The sources, lock and package store must stay as they were mounted.
+# The sources, lock, package store, headers and provider library must stay as
+# they were mounted or pinned.
 unchanged() {
   local file entry
-  for file in /src/*.blood /src/package.lock; do
+  for file in /src/*.blood /src/provider.c /src/package.lock; do
     [[ $(sha256sum <"${file##*/}") == "$(sha256sum <"$file")" ]] || die "${file##*/} changed"
   done
   if [[ -n $store ]]; then
     for entry in /package-store/* /package-store/.[!.]*; do
       diff -r -- "$entry" "$store/${entry##*/}" >/dev/null || die 'package store changed'
     done
+  fi
+  if [[ -n $provider_digest ]]; then
+    diff -r -- /headers vendor/include >/dev/null || die 'OpenSSL headers changed'
+    [[ $(ls -A vendor/lib) == libcrypto.so ]] || die 'link directory changed'
+    has_digest vendor/lib/libcrypto.so "$provider_digest" || die 'libcrypto link input changed'
+    has_digest "$libcrypto" "$provider_digest" || die 'libcrypto changed'
   fi
 }
 
@@ -116,15 +131,33 @@ check_blood_version() { # expected version
   fi
 }
 
+# Lays out what package.blood names under vendor/, in the scratch copy only: the
+# pinned headers, and the image's pinned libcrypto.so.3 under the name that the
+# linker looks for. The program still loads libcrypto.so.3 from the image.
+prepare_provider() { # libcrypto digest, OpenSSL version
+  [[ -z ${LD_LIBRARY_PATH:-} && -z ${LD_PRELOAD:-} ]] || die 'loader override'
+  unset CPATH C_INCLUDE_PATH LIBRARY_PATH
+  [[ ! -e /usr/include/openssl && ! -e /usr/include/x86_64-linux-gnu/openssl \
+    && ! -e /usr/local/include/openssl ]] || die 'image has other OpenSSL headers'
+  has_digest "$libcrypto" "$1" || die 'libcrypto digest'
+  grep -Fq "OPENSSL_VERSION_STR \"$2\"" /headers/openssl/opensslv.h || die 'header version'
+  [[ ! -e vendor ]] || die 'unexpected vendor directory'
+  mkdir -p vendor/include vendor/lib
+  cp -R /headers/. vendor/include/
+  cp -- "$libcrypto" vendor/lib/libcrypto.so
+  provider_digest=$1
+}
+
 # Toolchain checks, offline package fetch, cold and frozen checks, and lint.
-prepare_native() { # clang, lld, glibc and Blood versions, store path under HOME
+prepare_native() { # clang, lld, glibc, Blood, store path under HOME, libcrypto digest, OpenSSL
   export PATH=/blood:$PATH BLOOD_TOOLCHAIN=local BLOOD_NO_VERDICT_CACHE=1
   [[ $(clang --version) == *"clang version $1"* ]] || die 'clang version'
   [[ $(ld.lld --version) == *"LLD $2"* ]] || die 'lld version'
   [[ $(python3 -I -c 'import os; print(os.confstr("CS_GNU_LIBC_VERSION"))') == "glibc $3" ]] \
     || die 'glibc version'
   check_blood_version "$4"
-  [[ -d /package-store && ! -e /contract ]] || die 'native mounts'
+  [[ -d /package-store && -d /headers && ! -e /contract ]] || die 'native mounts'
+  prepare_provider "$6" "$7"
   # Blood accepts only a store owned by the current user.
   store=$HOME/$5
   mkdir -p "$store"
@@ -137,25 +170,48 @@ prepare_native() { # clang, lld, glibc and Blood versions, store path under HOME
   step blood lint
 }
 
+# Any libcrypto that the built program records must be the pinned one.
+check_linkage() {
+  local listing name arrow path found=0
+  listing=$(ldd /scratch/server) || die 'cannot list program libraries'
+  [[ $listing != *'not found'* ]] || die 'unresolved library'
+  while read -r name arrow path _; do
+    [[ $name == *libcrypto* ]] || continue
+    [[ $name == libcrypto.so.3 && $arrow == '=>' \
+      && $(realpath -e -- "$path") == "$(realpath -e -- "$libcrypto")" ]] \
+      || die 'program resolves another libcrypto'
+    found=1
+  done <<<"$listing"
+  if ((found == 1)); then
+    printf 'native: program resolves the pinned libcrypto.so.3\n'
+  else
+    printf 'native: program records no libcrypto dependency\n'
+  fi
+}
+
 build_server() {
   step blood build --frozen -o /scratch/server
+  check_linkage
 }
 
 check_native() { # arguments of prepare_native
   prepare_native "$@"
 
-  local log=$TMPDIR/native-test.log status=0 found=0 line
-  local summary='^ok listed=[0-9]+ picked=([1-9][0-9]*) executed=([0-9]+) passed=([0-9]+) failed=0 skipped=0 refused=0$'
+  local log=$TMPDIR/native-test.log status=0 found=0 line declared
+  # A successful run reports listed=0; picked, executed and passed carry the test counts.
+  local summary='^ok listed=0 picked=([1-9][0-9]*) executed=([0-9]+) passed=([0-9]+) failed=0 skipped=0 refused=0$'
+  declared=$(cat ./*_tests.blood | grep -c '^test "') || die 'no native tests declared'
   blood test --engine native --frozen >"$log" 2>&1 || status=$?
   cat "$log"
   ((status == 0)) || die 'native tests failed'
   while IFS= read -r line; do
     if [[ $line =~ $summary && ${BASH_REMATCH[2]} == "${BASH_REMATCH[1]}" \
-      && ${BASH_REMATCH[3]} == "${BASH_REMATCH[1]}" ]]; then
+      && ${BASH_REMATCH[3]} == "${BASH_REMATCH[1]}" ]] && ((BASH_REMATCH[1] == declared)); then
       found=$((found + 1))
     fi
   done <"$log"
   ((found == 1)) || die 'native tests did not all execute'
+  printf 'native: summary covers the %s declared tests\n' "$declared"
   unchanged
 
   build_server
@@ -209,8 +265,8 @@ check_node() { # Node.js and pnpm versions
 
 case ${1:-} in
   isolation) check_isolation ;;
-  native) check_native "$2" "$3" "$4" "$5" "$6" ;;
-  startup) check_startup "$2" "$3" "$4" "$5" "$6" "$7" ;;
+  native) check_native "${@:2}" ;;
+  startup) check_startup "${@:2}" ;;
   node) check_node "$2" "$3" ;;
   control)
     export PATH=/node/bin:$PATH
